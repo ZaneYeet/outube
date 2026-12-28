@@ -1,6 +1,7 @@
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, px,
+    Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div,
+    prelude::FluentBuilder as _, px, relative, rgb,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -11,10 +12,41 @@ use gpui_kit::{
     },
 };
 
+use crate::analytics::WordAnalysisReport;
 use crate::app::OutlierRadarApp;
 use crate::models::format_compact_count;
 use crate::theme::palette;
 use crate::ui::uiverse_input::uiverse_input_field;
+
+/// Distinct high-contrast colors cycling endlessly for unlimited compared words.
+const COMPARE_COLORS: &[u32] = &[
+    0xF97316, // orange
+    0x38BDF8, // sky
+    0x22C55E, // green
+    0xA855F7, // purple
+    0xF43F5E, // rose
+    0xEAB308, // amber
+    0x14B8A6, // teal
+    0x6366F1, // indigo
+];
+
+fn compare_color(idx: usize) -> Hsla {
+    rgb(COMPARE_COLORS[idx % COMPARE_COLORS.len()]).into()
+}
+
+fn verdict_for(report: &WordAnalysisReport) -> (&'static str, Hsla) {
+    if report.match_count == 0 {
+        ("No matches", palette::text_muted())
+    } else if report.avg_outlier_score >= 3.0 {
+        ("Strong Outlier", rgb(0x22C55E).into())
+    } else if report.avg_outlier_score >= 1.5 {
+        ("Above Baseline", palette::emerald())
+    } else if report.avg_outlier_score >= 1.0 {
+        ("Near Baseline", palette::text_primary())
+    } else {
+        ("Below Baseline", rgb(0xF87171).into())
+    }
+}
 
 pub fn render_word_analyzer_view(
     app: &OutlierRadarApp,
@@ -23,18 +55,7 @@ pub fn render_word_analyzer_view(
     let query = app.word_analyzer_query.trim();
     let report = &app.word_analyzer_report;
     let has_query = !query.is_empty();
-
-    let (verdict, verdict_color): (&str, gpui_kit::Hsla) = if report.match_count == 0 {
-        ("No matching videos", palette::text_muted())
-    } else if report.avg_outlier_score >= 3.0 {
-        ("Strong Outlier Signal", gpui_kit::rgb(0x22C55E).into())
-    } else if report.avg_outlier_score >= 1.5 {
-        ("Above Baseline", palette::emerald())
-    } else if report.avg_outlier_score >= 1.0 {
-        ("Near Baseline", palette::text_primary())
-    } else {
-        ("Below Baseline / Weak", gpui_kit::rgb(0xF87171).into())
-    };
+    let (verdict, verdict_color) = verdict_for(report);
 
     v_flex()
         .size_full()
@@ -58,14 +79,16 @@ pub fn render_word_analyzer_view(
                     div()
                         .text_size(px(13.5))
                         .text_color(palette::text_secondary())
-                        .child("Test any word or short title locally against your database — zero AI required."),
+                        .child(
+                            "Test any word or short title locally against your database — and compare unlimited words side by side.",
+                        ),
                 ),
         )
-        // Explicit simplicity warning banner
+        // Warning banner
         .child(
             h_flex()
                 .w_full()
-                .max_w(px(900.0))
+                .max_w(px(1080.0))
                 .px_4()
                 .py_3()
                 .gap_2()
@@ -92,14 +115,20 @@ pub fn render_word_analyzer_view(
                         ),
                 ),
         )
-        // Input bar
+        // Input bar + Analyze + Add to Comparison
         .child(
             h_flex()
                 .w_full()
-                .max_w(px(900.0))
-                .gap_3()
+                .max_w(px(1080.0))
+                .gap_2()
+                .flex_wrap()
                 .items_center()
-                .child(div().flex_1().min_w_0().child(uiverse_input_field(&app.word_analyzer_input)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(260.0))
+                        .child(uiverse_input_field(&app.word_analyzer_input)),
+                )
                 .child(
                     Button::new("word-analyze-btn")
                         .primary()
@@ -108,13 +137,26 @@ pub fn render_word_analyzer_view(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.run_word_analysis(cx);
                         })),
+                )
+                .child(
+                    Button::new("word-add-compare-btn")
+                        .outline()
+                        .rounded_full()
+                        .label("+ Add to Comparison")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_word_to_comparison(window, cx);
+                        })),
                 ),
         )
-        // Results
+        // Unlimited Word Comparison Section (charts + table)
+        .when(!app.word_comparisons.is_empty(), |el| {
+            el.child(render_comparison_section(&app.word_comparisons, cx))
+        })
+        // Single-word results
         .child(if !has_query {
             div()
                 .w_full()
-                .max_w(px(900.0))
+                .max_w(px(1080.0))
                 .p_8()
                 .rounded(px(16.0))
                 .border_1()
@@ -122,12 +164,12 @@ pub fn render_word_analyzer_view(
                 .bg(palette::surface_elevated())
                 .text_sm()
                 .text_color(palette::text_muted())
-                .child("Enter a word like \"secret\", \"100 days\", or \"challenge\" to see its local outlier score.")
+                .child("Enter a word like \"secret\", \"100 days\", or \"challenge\", press Enter, or click \"+ Add to Comparison\" to chart unlimited words side by side.")
                 .into_any_element()
         } else if report.match_count == 0 {
             div()
                 .w_full()
-                .max_w(px(900.0))
+                .max_w(px(1080.0))
                 .p_8()
                 .rounded(px(16.0))
                 .border_1()
@@ -136,7 +178,7 @@ pub fn render_word_analyzer_view(
                 .text_sm()
                 .text_color(palette::text_secondary())
                 .child(format!(
-                    "No videos matched \"{query}\". Try fewer words or remove double quotes."
+                    "No videos matched \"{query}\". Try fewer words or check spelling."
                 ))
                 .into_any_element()
         } else {
@@ -144,7 +186,6 @@ pub fn render_word_analyzer_view(
                 .w_full()
                 .max_w(px(1080.0))
                 .gap_5()
-                // Score summary strip
                 .child(
                     h_flex()
                         .w_full()
@@ -177,7 +218,6 @@ pub fn render_word_analyzer_view(
                         ))
                         .child(metric_card("Signal Verdict", verdict.to_string(), verdict_color)),
                 )
-                // Top matching videos list
                 .child(
                     div()
                         .text_sm()
@@ -286,7 +326,309 @@ pub fn render_word_analyzer_view(
         })
 }
 
-fn metric_card(label: &'static str, value: String, color: gpui_kit::Hsla) -> impl IntoElement {
+fn render_comparison_section(
+    items: &[WordAnalysisReport],
+    cx: &mut Context<OutlierRadarApp>,
+) -> impl IntoElement {
+    let max_avg = items
+        .iter()
+        .map(|r| r.avg_outlier_score)
+        .fold(0.01_f64, f64::max);
+    let max_median = items
+        .iter()
+        .map(|r| r.median_outlier_score)
+        .fold(0.01_f64, f64::max);
+    let max_matches = items.iter().map(|r| r.match_count).max().unwrap_or(1).max(1);
+    let max_views = items.iter().map(|r| r.total_views).max().unwrap_or(1).max(1);
+
+    v_flex()
+        .w_full()
+        .max_w(px(1080.0))
+        .p_5()
+        .gap_4()
+        .rounded(px(18.0))
+        .border_1()
+        .border_color(palette::emerald_border())
+        .bg(palette::surface_elevated())
+        // Header + Clear All
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(palette::text_primary())
+                        .child(format!("Word Comparison ({} words)", items.len())),
+                )
+                .child(
+                    Button::new("word-compare-clear")
+                        .xsmall()
+                        .outline()
+                        .rounded_full()
+                        .label("Clear All")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_word_comparisons(cx);
+                        })),
+                ),
+        )
+        // Word chips with remove button
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .flex_wrap()
+                .children(items.iter().enumerate().map(|(idx, r)| {
+                    let color = compare_color(idx);
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(color)
+                        .bg(palette::surface_input())
+                        .child(div().size(px(8.0)).rounded_full().bg(color))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette::text_primary())
+                                .child(r.query.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(gpui_kit::ElementId::Name(
+                                    format!("wc-rm-{idx}-{}", r.query).into(),
+                                ))
+                                .text_xs()
+                                .text_color(palette::text_muted())
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(rgb(0xEF4444)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_word_from_comparison(idx, cx);
+                                }))
+                                .child("x"),
+                        )
+                })),
+        )
+        // Charts grid
+        .child(
+            h_flex()
+                .w_full()
+                .gap_4()
+                .flex_wrap()
+                .items_start()
+                .child(bar_chart_card(
+                    "Average Outlier Score",
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            (
+                                r.query.clone(),
+                                (r.avg_outlier_score / max_avg) as f32,
+                                format!("{:.2}x", r.avg_outlier_score),
+                                compare_color(i),
+                            )
+                        })
+                        .collect(),
+                ))
+                .child(bar_chart_card(
+                    "Median Outlier Score",
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            (
+                                r.query.clone(),
+                                (r.median_outlier_score / max_median) as f32,
+                                format!("{:.2}x", r.median_outlier_score),
+                                compare_color(i),
+                            )
+                        })
+                        .collect(),
+                ))
+                .child(bar_chart_card(
+                    "Hit Rate (% >= 3.0x)",
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            (
+                                r.query.clone(),
+                                (r.high_signal_pct / 100.0) as f32,
+                                format!("{:.0}%", r.high_signal_pct),
+                                compare_color(i),
+                            )
+                        })
+                        .collect(),
+                ))
+                .child(bar_chart_card(
+                    "Matching Videos",
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            (
+                                r.query.clone(),
+                                r.match_count as f32 / max_matches as f32,
+                                r.match_count.to_string(),
+                                compare_color(i),
+                            )
+                        })
+                        .collect(),
+                ))
+                .child(bar_chart_card(
+                    "Total Views",
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            (
+                                r.query.clone(),
+                                r.total_views as f32 / max_views as f32,
+                                format_compact_count(r.total_views),
+                                compare_color(i),
+                            )
+                        })
+                        .collect(),
+                )),
+        )
+        // Compact side-by-side summary table
+        .child(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .pt_2()
+                .border_t_1()
+                .border_color(palette::hairline())
+                .children(items.iter().enumerate().map(|(idx, r)| {
+                    let color = compare_color(idx);
+                    let (v_label, v_color) = verdict_for(r);
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_3()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(10.0))
+                        .bg(palette::surface_input())
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().size(px(8.0)).rounded_full().bg(color))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_primary())
+                                        .child(r.query.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family("Cascadia Mono")
+                                        .text_color(v_color)
+                                        .child(v_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("Cascadia Mono")
+                                .text_color(palette::text_secondary())
+                                .child(format!(
+                                    "Avg {:.2}x · Med {:.2}x · Hit {:.0}% · {} vids · {} views",
+                                    r.avg_outlier_score,
+                                    r.median_outlier_score,
+                                    r.high_signal_pct,
+                                    r.match_count,
+                                    format_compact_count(r.total_views)
+                                )),
+                        )
+                })),
+        )
+}
+
+fn bar_chart_card(
+    title: &'static str,
+    bars: Vec<(String, f32, String, Hsla)>,
+) -> impl IntoElement {
+    v_flex()
+        .flex_1()
+        .min_w(px(300.0))
+        .p_4()
+        .gap_3()
+        .rounded(px(14.0))
+        .border_1()
+        .border_color(palette::hairline())
+        .bg(palette::surface_input())
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary())
+                .child(title),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .children(bars.into_iter().map(|(label, ratio, readout, color)| {
+                    let frac = ratio.clamp(0.0, 1.0);
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette::text_secondary())
+                                        .truncate()
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family("Cascadia Mono")
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_primary())
+                                        .child(readout),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(10.0))
+                                .rounded_full()
+                                .bg(palette::bg())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(frac.max(if frac > 0.0 { 0.03 } else { 0.0 })))
+                                        .rounded_full()
+                                        .bg(color),
+                                ),
+                        )
+                })),
+        )
+}
+
+fn metric_card(label: &'static str, value: String, color: Hsla) -> impl IntoElement {
     v_flex()
         .min_w(px(155.0))
         .p_4()

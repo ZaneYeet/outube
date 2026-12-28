@@ -182,6 +182,7 @@ pub struct OutlierRadarApp {
     pub word_analyzer_input: Entity<InputState>,
     pub word_analyzer_query: String,
     pub word_analyzer_report: crate::analytics::WordAnalysisReport,
+    pub word_comparisons: Vec<crate::analytics::WordAnalysisReport>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -422,6 +423,7 @@ impl OutlierRadarApp {
             word_analyzer_input,
             word_analyzer_query: String::new(),
             word_analyzer_report: crate::analytics::WordAnalysisReport::default(),
+            word_comparisons: Vec::new(),
             _subscriptions: vec![search_sub, word_sub, add_channel_sub, api_key_sub],
         };
         // Build O(1) lookup caches and initial filtered index cache before first render.
@@ -2573,7 +2575,7 @@ impl OutlierRadarApp {
 
     pub fn ensure_daily_quota_fresh(&mut self) {
         if self.settings.ensure_quota_fresh(Utc::now()) {
-            let _ = self.db.save_settings(&self.settings);
+            self.save_settings_async();
         }
     }
 
@@ -2642,7 +2644,7 @@ impl OutlierRadarApp {
             .cloned()
             .collect();
         let favorite_ids = self.settings.favorite_channel_ids.clone();
-        let skip_channel_ids = self.db.recently_synced_channel_ids(Utc::now(), 24, 168);
+        let db_for_skip = self.db.clone();
         let start_topic_cursor = self.settings.scrape_topic_cursor;
         let start_cat_cursor = self.settings.scrape_category_cursor;
         self.show_scrape_dialog = false;
@@ -2656,8 +2658,9 @@ impl OutlierRadarApp {
         let languages_bg = languages.clone();
         let api_key_bg = api_key.clone();
         let (quota_hit_tx, mut quota_hit_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
-        let mut skip_ids_bg = skip_channel_ids;
         runtime.spawn(async move {
+            // Query recently synced channels OFF the UI thread so clicking Scrape is instant.
+            let mut skip_ids_bg = db_for_skip.recently_synced_channel_ids(Utc::now(), 24, 168);
             let api = YouTubeDataApiSource::new(api_key);
             // Scale timeout generously with selected quota budget (up to 20 min for a full 10K scrape)
             let timeout_secs = (180u64 + (budget as u64 / 10)).clamp(180, 1200);
@@ -2858,15 +2861,17 @@ impl OutlierRadarApp {
                 let now = Utc::now();
                 let langs_filter = languages.clone();
 
-                // Heavy work (language filtering, outlier math, SQLite batch fsync) runs
-                // OFF the UI thread so the window never freezes even during large scrapes!
+                // Heavy work (language filtering, outlier math, SQLite batch fsync, AND reload)
+                // runs OFF the UI thread so the window never freezes during large scrapes!
+                let need_reload = batch_count == 1
+                    || last_db_reload.elapsed() >= std::time::Duration::from_secs(4);
                 let persisted = runtime
                     .spawn(async move {
                         ch_videos.retain(|v| {
                             crate::youtube::is_allowed_language(&v.language, &langs_filter)
                         });
                         if ch_videos.is_empty() {
-                            return (db_writer, 0usize, 0usize);
+                            return (db_writer, 0usize, 0usize, None);
                         }
                         let ch_out = opt_ch.map(|mut ch| {
                             let (long_med, short_med, early_vph) =
@@ -2885,12 +2890,19 @@ impl OutlierRadarApp {
                                     (0, 0)
                                 }
                             };
-                        (db_writer, inserted_new, updated_existing)
+                        let reload = if need_reload && (inserted_new + updated_existing > 0) {
+                            let vids = db_writer.list_videos().unwrap_or_default();
+                            let chs = db_writer.list_channels().unwrap_or_default();
+                            Some((vids, chs))
+                        } else {
+                            None
+                        };
+                        (db_writer, inserted_new, updated_existing, reload)
                     })
                     .await;
 
-                let (updated_db, inserted_count, updated_count) = match persisted {
-                    Ok(triple) => triple,
+                let (updated_db, inserted_count, updated_count, reload_opt) = match persisted {
+                    Ok(quad) => quad,
                     Err(_) => break,
                 };
                 db_writer = updated_db;
@@ -2919,20 +2931,17 @@ impl OutlierRadarApp {
                         }
                     }
 
-                    // Throttle full reload so large scrapes stay 60fps smooth (avoid disk scan + full JSON reload every batch)
-                    let touched = inserted_count + updated_count;
-                    let reload_due = touched > 0
-                        && (batch_count == 1
-                            || last_db_reload.elapsed() >= std::time::Duration::from_secs(4));
-                    if reload_due {
+                    if let Some((vids, chs)) = reload_opt {
                         last_db_reload = std::time::Instant::now();
                         app.active_channel_filter = None;
-                        app.videos = app.db.list_videos().unwrap_or_default();
-                        app.channels = app.db.list_channels().unwrap_or_default();
+                        app.videos = vids;
+                        app.channels = chs;
+                        app.videos_version = app.videos_version.wrapping_add(1);
+                        app.rebuild_lookup_caches();
                         if batch_count == 1
-                            && let Some(first) = app.filtered_videos().first()
+                            && let Some(first_id) = app.videos.first().map(|v| v.video_id.clone())
                         {
-                            app.select_video(first.video_id.clone(), cx);
+                            app.selected_video_id = Some(first_id);
                         }
                         last_ui_notify = std::time::Instant::now();
                         cx.notify();
@@ -3620,6 +3629,48 @@ impl OutlierRadarApp {
         let query = self.word_analyzer_input.read(cx).value().trim().to_string();
         self.word_analyzer_query = query.clone();
         self.word_analyzer_report = crate::analytics::analyze_word_locally(&self.videos, &query);
+        cx.notify();
+    }
+
+    /// Analyze the current word (or last analyzed word) and add it to the
+    /// unlimited side-by-side comparison charts (updating if already present).
+    pub fn add_word_to_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_input = self.word_analyzer_input.read(cx).value().trim().to_string();
+        let query = if !raw_input.is_empty() {
+            raw_input
+        } else {
+            self.word_analyzer_query.trim().to_string()
+        };
+        if query.is_empty() {
+            window.push_notification("Enter a word or phrase first", cx);
+            return;
+        }
+        let report = crate::analytics::analyze_word_locally(&self.videos, &query);
+        self.word_analyzer_query = query.clone();
+        self.word_analyzer_report = report.clone();
+        if let Some(existing) = self
+            .word_comparisons
+            .iter_mut()
+            .find(|r| r.query.eq_ignore_ascii_case(&query))
+        {
+            *existing = report;
+            window.push_notification(format!("Updated \"{query}\" in comparison"), cx);
+        } else {
+            self.word_comparisons.push(report);
+            window.push_notification(format!("Added \"{query}\" to comparison"), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn remove_word_from_comparison(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.word_comparisons.len() {
+            self.word_comparisons.remove(index);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_word_comparisons(&mut self, cx: &mut Context<Self>) {
+        self.word_comparisons.clear();
         cx.notify();
     }
 
