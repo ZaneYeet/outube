@@ -1,0 +1,24 @@
+[package]
+name = "outube-installer"
+version = "0.1.0"
+edition = "2024"
+description = "Custom animated Windows installer for OuTube."
+license = "MIT"
+
+[[bin]]
+name = "OuTube-Setup"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "0.12.0"
+dirs = "6"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "abort"

@@ -1,0 +1,29 @@
+# Rust build outputs
+/target/
+/installer/target/
+/installer/payload/
+/dist/
+
+# Local SQLite databases & backups (never commit user data or API keys)
+*.db
+*.db-shm
+*.db-wal
+*.db.bak.*
+*.db.moving_tmp
+db_location.txt
+
+# CodeGraph local index
+/.codegraph/
+
+# Android local build artifacts & SDK path
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.tmp
+*.log

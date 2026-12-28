@@ -1,0 +1,56 @@
+[package]
+name = "outube"
+version = "0.1.0"
+edition = "2024"
+description = "OuTube — lightweight AMOLED desktop app for discovering, analyzing, and tracking YouTube outlier videos."
+license = "MIT"
+
+[[bin]]
+name = "OuTube"
+path = "src/main.rs"
+
+[dependencies]
+# GUI framework (single dependency: GPUI + component + base + assets)
+gpui-kit = "0.12.0"
+
+# Async runtime & traits
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "process"] }
+async-trait = "0.1"
+
+# HTTP & parsing
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+roxmltree = "0.21"
+url = "2"
+
+# Database (zero external SQLite dependency)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Date / time & paths
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+
+# System integration
+open = "5"
+rfd = "0.15"
+
+# Error handling & structured logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "abort"
+
+[lints.clippy]
+dbg_macro = "deny"
+redundant_clone = "deny"
+todo = "deny"
