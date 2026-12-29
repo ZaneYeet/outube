@@ -191,7 +191,7 @@ impl OutlierRadarApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(4)
                 .enable_all()
                 .build()
                 .expect("failed to initialize tokio runtime"),
@@ -443,12 +443,12 @@ impl OutlierRadarApp {
         app
     }
 
-    /// Persist settings off the GPUI UI thread so slow disk fsyncs or
-    /// background SQLite writes can never freeze the window ("Not Responding").
+    /// Persist settings off the GPUI UI thread (and off Tokio async workers) so slow disk
+    /// fsyncs or background SQLite writes can never freeze the window or starve HTTP tasks.
     fn save_settings_async(&self) {
         let mut db = self.db.clone();
         let settings = self.settings.clone();
-        self.runtime.spawn(async move {
+        self.runtime.spawn_blocking(move || {
             let _ = db.save_settings(&settings);
         });
     }
@@ -469,7 +469,7 @@ impl OutlierRadarApp {
             while offset < total_expected {
                 let db_page = db.clone();
                 let res = runtime
-                    .spawn(async move { db_page.list_videos_page(page_size, offset) })
+                    .spawn_blocking(move || db_page.list_videos_page(page_size, offset))
                     .await;
                 let Ok(Ok(batch)) = res else {
                     break;
@@ -542,7 +542,7 @@ impl OutlierRadarApp {
                             app.settings.api_quota_used_today = 1;
                             app.settings.api_quota_date =
                                 crate::models::current_quota_pt_date(Utc::now());
-                            let _ = app.db.save_settings(&app.settings);
+                            app.save_settings_async();
                         } else {
                             app.settings.api_quota_used_today = app
                                 .settings
@@ -554,7 +554,7 @@ impl OutlierRadarApp {
                     crate::youtube::QuotaProbeResult::Exhausted => {
                         crate::logger::warn("Live quota probe confirmed EXHAUSTED (403 quotaExceeded)");
                         app.settings.api_quota_used_today = 10_000;
-                        let _ = app.db.save_settings(&app.settings);
+                        app.save_settings_async();
                     }
                     crate::youtube::QuotaProbeResult::Error(msg) => {
                         crate::logger::warn(format!("Live quota probe inconclusive: {msg}"));
@@ -774,7 +774,7 @@ impl OutlierRadarApp {
                     let mut db_batch = db.clone();
                     let found_for_db = found_batch.clone();
                     let _ = runtime
-                        .spawn(async move {
+                        .spawn_blocking(move || {
                             let _ = db_batch.mark_videos_is_short_batch(&found_for_db);
                         })
                         .await;
@@ -829,7 +829,7 @@ impl OutlierRadarApp {
                     let mut db_batch = db.clone();
                     let found_for_db = rss_found.clone();
                     let _ = runtime
-                        .spawn(async move {
+                        .spawn_blocking(move || {
                             let _ = db_batch.mark_videos_is_short_batch(&found_for_db);
                         })
                         .await;
@@ -893,17 +893,30 @@ impl OutlierRadarApp {
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let res = runtime
-                .spawn(async move { db.reclassify_all_videos_shorts(window_n, short_thresh) })
+                .spawn_blocking(move || {
+                    let outcome = db.reclassify_all_videos_shorts(window_n, short_thresh)?;
+                    let reloaded = if outcome.0 > 0 {
+                        Some((
+                            db.list_videos().unwrap_or_default(),
+                            db.list_channels().unwrap_or_default(),
+                        ))
+                    } else {
+                        None
+                    };
+                    Ok::<_, crate::db::DbError>((outcome, reloaded))
+                })
                 .await;
             match res {
-                Ok(Ok((changed, total))) => {
+                Ok(Ok(((changed, total), reloaded))) => {
                     crate::logger::info(format!(
                         "Shorts reclassification complete: {changed} changed out of {total} videos"
                     ));
-                    if changed > 0 {
+                    if let Some((vids, chs)) = reloaded {
                         let _ = this.update(cx, |app, cx| {
-                            app.videos = app.db.list_videos().unwrap_or_default();
-                            app.channels = app.db.list_channels().unwrap_or_default();
+                            app.videos = vids;
+                            app.channels = chs;
+                            app.videos_version = app.videos_version.wrapping_add(1);
+                            app.rebuild_lookup_caches();
                             cx.notify();
                         });
                     }
@@ -1641,7 +1654,8 @@ impl OutlierRadarApp {
 
     pub fn set_scrape_percent(&mut self, pct: u8, cx: &mut Context<Self>) {
         self.settings.scrape_quota_percent = pct.clamp(5, 100);
-        let _ = self.db.save_settings(&self.settings);
+        // Never block the GPUI UI thread on SQLite write lock / disk fsync.
+        self.save_settings_async();
         cx.notify();
     }
 
@@ -1837,6 +1851,31 @@ impl OutlierRadarApp {
                 Notification::new().title("Blocked URL").message(err.to_string()),
                 cx,
             );
+        }
+    }
+
+    /// Launch the ephemeral in-app WebView2 YouTube player (Beta) for a video URL.
+    /// Zero idle cost: runs in a child process and closes automatically on end or Esc/close.
+    pub fn play_video_in_app(&self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = crate::security::validate_official_youtube_url(raw_url) {
+            window.push_notification(
+                Notification::new().title("Blocked URL").message(err.to_string()),
+                cx,
+            );
+            return;
+        }
+        let Some(video_id) = crate::security::extract_youtube_video_id(raw_url) else {
+            window.push_notification(
+                Notification::warning("This link is not a valid YouTube video URL."),
+                cx,
+            );
+            return;
+        };
+        if let Err(err) = crate::player::spawn_video_player(&video_id) {
+            crate::logger::warn(format!(
+                "Failed to spawn WebView2 player ({err}); falling back to browser"
+            ));
+            self.open_url_safely(raw_url, window, cx);
         }
     }
 
@@ -2622,6 +2661,10 @@ impl OutlierRadarApp {
         self.sync_loaded_count = 0;
         self.sync_updated_count = 0;
         self.sync_started_at = Some(std::time::Instant::now());
+        crate::logger::notify_os(
+            "OuTube Scraping Started",
+            format!("Scraping in the background (budget: {budget} quota units)."),
+        );
         cx.notify();
 
         let runtime = self.runtime.clone();
@@ -2659,8 +2702,21 @@ impl OutlierRadarApp {
         let api_key_bg = api_key.clone();
         let (quota_hit_tx, mut quota_hit_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
         runtime.spawn(async move {
-            // Query recently synced channels OFF the UI thread so clicking Scrape is instant.
-            let mut skip_ids_bg = db_for_skip.recently_synced_channel_ids(Utc::now(), 24, 168);
+            crate::logger::info(format!(
+                "Scrape started: budget={budget} units, topic_search={is_topic_search}, niche='{niche}', tracked_channels={}",
+                tracked_channels.len()
+            ));
+            // Query recently synced channels on Tokio's blocking pool so neither the UI thread
+            // nor async HTTP worker threads are ever stalled by SQLite locks.
+            let mut skip_ids_bg = tokio::task::spawn_blocking(move || {
+                db_for_skip.recently_synced_channel_ids(Utc::now(), 24, 168)
+            })
+            .await
+            .unwrap_or_default();
+            crate::logger::info(format!(
+                "Scrape skip list loaded: {} recently synced channels",
+                skip_ids_bg.len()
+            ));
             let api = YouTubeDataApiSource::new(api_key);
             // Scale timeout generously with selected quota budget (up to 20 min for a full 10K scrape)
             let timeout_secs = (180u64 + (budget as u64 / 10)).clamp(180, 1200);
@@ -2705,6 +2761,7 @@ impl OutlierRadarApp {
                     }
                     while let Some(Ok((ch, res))) = join_set.join_next().await {
                         done_priority += 1;
+                        let total_steps = total_priority.max(12);
                         if let Ok(fetched) = res {
                             extra_spent = extra_spent.saturating_add(fetched.quota_units_used);
                             if !fetched.not_modified && !fetched.videos.is_empty() {
@@ -2718,12 +2775,19 @@ impl OutlierRadarApp {
                                     fetched.videos,
                                     extra_spent,
                                     done_priority,
-                                    total_priority.max(12),
+                                    total_steps,
                                 ));
+                            } else {
+                                let _ = tx_bg.send((None, Vec::new(), extra_spent, done_priority, total_steps));
                             }
+                        } else {
+                            let _ = tx_bg.send((None, Vec::new(), extra_spent, done_priority, total_steps));
                         }
                     }
                 }
+                crate::logger::info(format!(
+                    "Scrape priority phase done: checked={done_priority}/{total_priority}, spent={extra_spent}/{budget}"
+                ));
 
                 let remaining_budget = budget.saturating_sub(extra_spent);
                 if remaining_budget < 10 {
@@ -2820,6 +2884,10 @@ impl OutlierRadarApp {
 
                         match round_res {
                             Ok(outcome) => {
+                                crate::logger::info(format!(
+                                    "Scrape discovery round {round_idx} ok: quota_used={}, next_topic={}, next_cat={}",
+                                    outcome.quota_used, outcome.next_topic_cursor, outcome.next_category_cursor
+                                ));
                                 cur_topic = outcome.next_topic_cursor;
                                 cur_cat = outcome.next_category_cursor;
                                 let _ = cursor_tx.send((cur_topic, cur_cat));
@@ -2831,10 +2899,14 @@ impl OutlierRadarApp {
                                 }
                             }
                             Err(crate::youtube::YouTubeError::QuotaExceeded) => {
+                                crate::logger::warn("Scrape stopped: YouTube daily quota exceeded");
                                 let _ = quota_hit_tx.send(true);
                                 break;
                             }
                             Err(err) => {
+                                crate::logger::warn(format!(
+                                    "Scrape discovery round {round_idx} ended early: {err}"
+                                ));
                                 tracing::warn!(round = round_idx, %err, "discovery round ended early; retrying next round");
                                 empty_rounds += 1;
                                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2862,11 +2934,11 @@ impl OutlierRadarApp {
                 let langs_filter = languages.clone();
 
                 // Heavy work (language filtering, outlier math, SQLite batch fsync, AND reload)
-                // runs OFF the UI thread so the window never freezes during large scrapes!
+                // runs on Tokio's blocking pool so neither the UI thread nor async HTTP workers stall.
                 let need_reload = batch_count == 1
                     || last_db_reload.elapsed() >= std::time::Duration::from_secs(4);
                 let persisted = runtime
-                    .spawn(async move {
+                    .spawn_blocking(move || {
                         ch_videos.retain(|v| {
                             crate::youtube::is_allowed_language(&v.language, &langs_filter)
                         });
@@ -2968,7 +3040,20 @@ impl OutlierRadarApp {
                 if quota_hit_rx.try_recv().unwrap_or(false) {
                     app.settings.api_quota_used_today = 10_000;
                 }
-                let _ = app.db.save_settings(&app.settings);
+                crate::logger::info(format!(
+                    "Scrape finished: new={}, updated={}, quota_used={}",
+                    app.sync_loaded_count, app.sync_updated_count, app.settings.api_quota_used_today
+                ));
+                crate::logger::notify_os(
+                    "OuTube Scrape Complete",
+                    format!(
+                        "Added {} new and updated {} videos ({}/10,000 quota used).",
+                        app.sync_loaded_count,
+                        app.sync_updated_count,
+                        app.settings.api_quota_used_today
+                    ),
+                );
+                app.save_settings_async();
                 app.reload_from_db();
                 app.prefetch_thumbnails(cx);
                 app.prefetch_channel_avatars(cx);

@@ -1,6 +1,8 @@
 @echo off
 setlocal enabledelayedexpansion
 
+cd /d "%~dp0"
+
 echo ========================================================
 echo   Building OuTube + Custom Animated Installer
 echo ========================================================
@@ -19,13 +21,14 @@ if defined VCVARS (
     echo [1/4] Initializing MSVC environment...
     call "%VCVARS%" >nul
 ) else (
-    echo [1/4] Using existing environment (vcvars64.bat not found in default paths)...
+    echo [1/4] Using existing environment (vcvars64.bat not found in default paths^)...
 )
 
 echo [2/4] Building OuTube.exe (release)...
 cargo build --release
 if errorlevel 1 (
     echo ERROR: Failed to build OuTube.exe
+    pause
     exit /b 1
 )
 
@@ -34,12 +37,14 @@ if not exist "installer\payload" mkdir "installer\payload"
 copy /Y "target\release\OuTube.exe" "installer\payload\OuTube.exe" >nul
 if errorlevel 1 (
     echo ERROR: Failed to copy OuTube.exe into installer\payload\
+    pause
     exit /b 1
 )
 
 cargo build --release --manifest-path installer\Cargo.toml
 if errorlevel 1 (
     echo ERROR: Failed to build OuTube-Setup.exe
+    pause
     exit /b 1
 )
 
@@ -53,4 +58,5 @@ echo   Build Complete!
 echo     App:       dist\OuTube.exe
 echo     Installer: dist\OuTube-Setup.exe
 echo ========================================================
+pause
 endlocal

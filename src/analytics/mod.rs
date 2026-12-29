@@ -590,7 +590,9 @@ pub fn analyze_word_locally(videos: &[Video], query: &str) -> WordAnalysisReport
         .iter()
         .enumerate()
         .filter(|(_, v)| {
-            crate::models::matches_exact_search_query(&v.title, &v.channel_title, trimmed)
+            // Search video titles only (never channel names) using exact whole-word matching.
+            // Multiple space-separated words must all appear in the title, in any position.
+            crate::models::matches_exact_search_query(&v.title, "", trimmed)
         })
         .map(|(i, _)| i)
         .collect();

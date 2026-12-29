@@ -958,7 +958,6 @@ impl Database {
         }
 
         tx.commit()?;
-        let _ = conn.execute_batch("PRAGMA optimize;");
         drop(conn);
         self.refresh_mtime();
         Ok((inserted_new, updated_existing))

@@ -7,6 +7,7 @@ mod cache;
 mod db;
 mod logger;
 mod models;
+mod player;
 mod security;
 mod theme;
 mod ui;
@@ -40,6 +41,13 @@ fn run_headless_pre_reset_scrape() {
         return;
     }
 
+    logger::notify_os(
+        "OuTube Auto-Scrape Started",
+        format!(
+            "Running pre-reset background scrape ({remaining} quota units remaining before midnight PT / 1:30 PM IST)."
+        ),
+    );
+
     let api_key = settings.youtube_api_key.clone();
     let niche = settings.target_niche.clone();
     let window_n = settings.baseline_window_n;
@@ -51,7 +59,7 @@ fn run_headless_pre_reset_scrape() {
     let cat_cursor = settings.scrape_category_cursor;
     let mut db_writer = db.clone();
 
-    let (spent, next_topic, next_cat) = rt.block_on(async move {
+    let (spent, inserted_total, updated_total, next_topic, next_cat) = rt.block_on(async move {
         let api = crate::youtube::YouTubeDataApiSource::new(api_key);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
             Option<crate::models::Channel>,
@@ -62,6 +70,8 @@ fn run_headless_pre_reset_scrape() {
         )>();
         let handle = tokio::spawn(async move {
             let mut total_spent = 0u32;
+            let mut total_new = 0usize;
+            let mut total_updated = 0usize;
             while let Some((opt_ch, mut ch_videos, s, _, _)) = rx.recv().await {
                 total_spent = s;
                 ch_videos.retain(|v| crate::youtube::is_allowed_language(&v.language, &languages));
@@ -82,9 +92,14 @@ fn run_headless_pre_reset_scrape() {
                     ch.last_synced_at = Some(now);
                     ch
                 });
-                let _ = db_writer.upsert_channel_batch(ch_out.as_ref(), &ch_videos, now);
+                if let Ok((new_n, upd_n)) =
+                    db_writer.upsert_channel_batch(ch_out.as_ref(), &ch_videos, now)
+                {
+                    total_new += new_n;
+                    total_updated += upd_n;
+                }
             }
-            total_spent
+            (total_spent, total_new, total_updated)
         });
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(360),
@@ -100,10 +115,16 @@ fn run_headless_pre_reset_scrape() {
             ),
         )
         .await;
-        let streamed_spent = handle.await.unwrap_or(0);
+        let (streamed_spent, total_new, total_updated) = handle.await.unwrap_or((0, 0, 0));
         match outcome {
-            Ok(Ok(out)) => (out.quota_used.max(streamed_spent), out.next_topic_cursor, out.next_category_cursor),
-            _ => (streamed_spent, topic_cursor, cat_cursor),
+            Ok(Ok(out)) => (
+                out.quota_used.max(streamed_spent),
+                total_new,
+                total_updated,
+                out.next_topic_cursor,
+                out.next_category_cursor,
+            ),
+            _ => (streamed_spent, total_new, total_updated, topic_cursor, cat_cursor),
         }
     });
 
@@ -111,11 +132,28 @@ fn run_headless_pre_reset_scrape() {
     settings.scrape_topic_cursor = next_topic;
     settings.scrape_category_cursor = next_cat;
     let _ = db.save_settings(&settings);
+    logger::notify_os(
+        "OuTube Auto-Scrape Complete",
+        format!(
+            "Added {inserted_total} new and updated {updated_total} videos ({spent} quota units used)."
+        ),
+    );
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--play-video")
+        && let Some(video_id) = args.get(pos + 1)
+    {
+        logger::init();
+        logger::info(format!("Launching ephemeral WebView2 player for {video_id}"));
+        player::run_video_player_window(video_id);
+        logger::info("Ephemeral WebView2 player exited");
+        return;
+    }
+
     logger::init();
-    if std::env::args().any(|a| a == "--auto-scrape-reset") {
+    if args.iter().any(|a| a == "--auto-scrape-reset") {
         logger::info("Running headless --auto-scrape-reset scrape");
         run_headless_pre_reset_scrape();
         logger::info("Finished headless --auto-scrape-reset scrape");

@@ -1565,6 +1565,17 @@ pub fn render_video_card(
                         }),
                     ))
                     .child(menu_item(
+                        format!("m-playapp-{}", video.video_id),
+                        "Play in App (Beta)",
+                        {
+                            let vid_play_in_app = vid_open_menu.clone();
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_menu_video_id = None;
+                                this.play_video_in_app(&vid_play_in_app, window, cx);
+                            })
+                        },
+                    ))
+                    .child(menu_item(
                         format!("m-openyt-{}", video.video_id),
                         "Open on YouTube",
                         cx.listener(move |this, _, window, cx| {

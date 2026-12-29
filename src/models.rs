@@ -672,20 +672,24 @@ impl Default for AppSettings {
     }
 }
 
-/// Check whether `haystack` contains `phrase` as a whole word/phrase (ASCII
-/// case-insensitive, bounded by non-alphanumeric characters or string edges).
+/// Check whether `haystack` contains `phrase` as a whole word/phrase
+/// (case-insensitive, bounded by non-alphanumeric characters or string edges).
 pub fn contains_whole_phrase(haystack: &str, phrase: &str) -> bool {
-    let p = phrase.trim().to_ascii_lowercase();
+    let p = phrase.trim().to_lowercase();
     if p.is_empty() {
         return true;
     }
-    let h = haystack.to_ascii_lowercase();
-    let hb = h.as_bytes();
-    let pb = p.as_bytes();
-    for (start, _) in h.match_indices(&p) {
-        let end = start + pb.len();
-        let before_ok = start == 0 || !hb[start - 1].is_ascii_alphanumeric();
-        let after_ok = end >= hb.len() || !hb[end].is_ascii_alphanumeric();
+    let h = haystack.to_lowercase();
+    for (start, matched) in h.match_indices(&p) {
+        let end = start + matched.len();
+        let before_ok = h[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = h[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
         if before_ok && after_ok {
             return true;
         }
@@ -1060,5 +1064,34 @@ mod tests {
         // Exact-only mode (used by Word Analyzer) never falls back to fuzzy/substring match
         assert!(matches_exact_search_query("I built a Rust compiler", "Dev", "rust"));
         assert!(!matches_exact_search_query("Trust the process", "Dev", "rust"));
+        // Multiple unquoted words match individually anywhere in the title, all required
+        assert!(matches_exact_search_query(
+            "I survived 100 crazy days",
+            "",
+            "100 days"
+        ));
+        assert!(!matches_exact_search_query(
+            "I survived 1000 days",
+            "",
+            "100 days"
+        ));
+        assert!(!matches_exact_search_query(
+            "100 holidays to remember",
+            "",
+            "100 days"
+        ));
+        assert!(matches_exact_search_query(
+            "The most difficult thing is a challenge",
+            "",
+            "difficult challenge"
+        ));
+        assert!(!matches_exact_search_query(
+            "The most difficult thing ever",
+            "",
+            "difficult challenge"
+        ));
+        // Unicode word boundary safety
+        assert!(matches_exact_search_query("Café review", "", "café"));
+        assert!(!matches_exact_search_query("Cafés review", "", "café"));
     }
 }

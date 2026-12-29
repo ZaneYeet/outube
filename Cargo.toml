@@ -40,6 +40,10 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 
+[target.'cfg(windows)'.dependencies]
+tao = "0.38"
+wry = { version = "0.58", default-features = false }
+
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
 

@@ -92,6 +92,51 @@ pub fn error(msg: impl AsRef<str>) {
     write_line("ERROR", msg.as_ref());
 }
 
+/// Show a native Windows toast notification asynchronously (no console window,
+/// zero extra crate dependencies). Silently logs on failure or non-Windows.
+pub fn notify_os(title: impl Into<String>, body: impl Into<String>) {
+    let title = title.into();
+    let body = body.into();
+    info(format!("OS notification: {title} — {body}"));
+
+    #[cfg(windows)]
+    {
+        std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let esc_xml = |s: &str| {
+                s.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+                    .replace('\'', "&apos;")
+            };
+            let esc_ps = |s: &str| s.replace('\'', "''");
+
+            let xml = format!(
+                "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+                esc_xml(&title),
+                esc_xml(&body)
+            );
+            let ps_script = format!(
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;\
+                 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null;\
+                 $x = New-Object Windows.Data.Xml.Dom.XmlDocument;\
+                 $x.LoadXml('{}');\
+                 $t = New-Object Windows.UI.Notifications.ToastNotification $x;\
+                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OuTube').Show($t);",
+                esc_ps(&xml)
+            );
+
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
