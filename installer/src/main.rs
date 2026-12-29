@@ -664,6 +664,7 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path) {
              $sc = $ws.CreateShortcut('{}'); \
              $sc.TargetPath = '{}'; \
              $sc.WorkingDirectory = '{}'; \
+             $sc.Description = 'OuTube'; \
              $sc.IconLocation = '{},0'; \
              $sc.Save()",
             lnk_path.display().to_string().replace('\'', "''"),
@@ -676,9 +677,16 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path) {
             target_exe.display().to_string().replace('\'', "''"),
         );
         let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ]);
         use std::os::windows::process::CommandExt as _;
-        cmd.creation_flags(0x08000000);
+        cmd.creation_flags(0x0800_0000);
         let _ = cmd.output();
     }
     #[cfg(not(windows))]
@@ -688,8 +696,15 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path) {
 }
 
 fn create_start_menu_shortcut(target_exe: &Path) {
-    if let Some(app_data) = dirs::config_dir() {
-        let dir = app_data.join("Microsoft").join("Windows").join("Start Menu").join("Programs");
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir);
+    if let Some(app_data) = base {
+        let dir = app_data
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
         let _ = std::fs::create_dir_all(&dir);
         create_shortcut(&dir.join("OuTube.lnk"), target_exe);
     }
