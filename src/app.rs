@@ -2608,6 +2608,89 @@ impl OutlierRadarApp {
         .detach();
     }
 
+    pub fn link_old_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Run rfd::FileDialog off the GPUI main thread to avoid nested Win32 message-loop
+        // RefCell double-borrow panics inside Window::draw / async_context.
+        let runtime = self.runtime.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = runtime
+                .spawn(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let path = rfd::FileDialog::new()
+                            .set_title("Link Old Database / Backup")
+                            .add_filter("SQLite database / backup", &["db", "sqlite", "sqlite3", "bak"])
+                            .add_filter("All files", &["*"])
+                            .pick_file()?;
+
+                        // Validate SQLite 3 magic header before opening so we never clobber or
+                        // initialize a non-database file.
+                        let is_sqlite = std::fs::File::open(&path)
+                            .and_then(|mut f| {
+                                use std::io::Read as _;
+                                let mut header = [0u8; 16];
+                                f.read_exact(&mut header)?;
+                                Ok(header == *b"SQLite format 3\0")
+                            })
+                            .unwrap_or(false);
+                        if !is_sqlite {
+                            return Some((
+                                path,
+                                Err(crate::db::DbError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "Selected file is not a valid SQLite 3 database (.db).",
+                                ))),
+                            ));
+                        }
+
+                        let res = Database::open(path.clone()).map(|db| {
+                            Database::remember_path(&path);
+                            db
+                        });
+                        Some((path, res))
+                    })
+                    .await
+                })
+                .await;
+
+            let Ok(Ok(Some((path, result)))) = outcome else {
+                return;
+            };
+
+            let _ = this.update_in(cx, |app, window, cx| match result {
+                Ok(opened_db) => {
+                    app.db = opened_db;
+                    app.reload_from_db();
+                    app.settings = app
+                        .db
+                        .load_settings()
+                        .unwrap_or_else(|_| app.settings.clone());
+                    app.scan_local_image_cache();
+                    app.prefetch_thumbnails(cx);
+                    app.prefetch_channel_avatars(cx);
+                    let msg = format!(
+                        "Linked database {} ({} channels, {} videos)",
+                        path.display(),
+                        app.channels.len(),
+                        app.videos.len()
+                    );
+                    crate::logger::info(&msg);
+                    window.push_notification(msg, cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    crate::logger::error(format!("Link old database error: {err}"));
+                    window.push_notification(
+                        Notification::new()
+                            .title("Failed to link database")
+                            .message(err.to_string()),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn backup_db_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let runtime = self.runtime.clone();
         let current_db = self.db.clone();

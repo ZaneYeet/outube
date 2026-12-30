@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 
 const APP_NAME: &str = "OuTube";
-const APP_VERSION: &str = "0.2.0";
+const APP_VERSION: &str = "0.2.1";
 const APP_EXE_NAME: &str = "OuTube.exe";
 
 /// Embedded release binary built by `build.bat` right before compiling the installer.

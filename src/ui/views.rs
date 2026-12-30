@@ -1846,6 +1846,15 @@ pub fn render_settings_view(
                                 })),
                         )
                         .child(
+                            Button::new("link-old-db")
+                                .small()
+                                .outline()
+                                .label("Link Old Database…")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.link_old_database(window, cx);
+                                })),
+                        )
+                        .child(
                             Button::new("backup-db")
                                 .small()
                                 .outline()
