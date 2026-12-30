@@ -2541,26 +2541,61 @@ impl OutlierRadarApp {
     }
 
     pub fn choose_sync_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-            let db_path = folder.join(DEFAULT_DB_FILENAME);
-            match self.db.move_to_path(&db_path) {
-                Ok(moved_db) => {
-                    self.db = moved_db;
-                    self.reload_from_db();
-                    self.settings = self
+        // Run rfd::FileDialog off the GPUI main thread to avoid nested Win32 message-loop
+        // RefCell double-borrow panics inside Window::draw / async_context.
+        let runtime = self.runtime.clone();
+        let current_db = self.db.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = runtime
+                .spawn(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let folder = rfd::FileDialog::new().pick_folder()?;
+                        let db_path = folder.join(DEFAULT_DB_FILENAME);
+                        let switched_existing = db_path.exists();
+                        let result = if switched_existing {
+                            match Database::open(db_path.clone()) {
+                                Ok(opened) => {
+                                    Database::remember_path(&db_path);
+                                    Ok(opened)
+                                }
+                                Err(err) => Err(err),
+                            }
+                        } else {
+                            let mut db = current_db;
+                            db.move_to_path(&db_path)
+                        };
+                        Some((db_path, switched_existing, result))
+                    })
+                    .await
+                })
+                .await;
+
+            let Ok(Ok(Some((db_path, switched_existing, result)))) = outcome else {
+                return;
+            };
+
+            let _ = this.update_in(cx, |app, window, cx| match result {
+                Ok(target_db) => {
+                    app.db = target_db;
+                    app.reload_from_db();
+                    app.settings = app
                         .db
                         .load_settings()
-                        .unwrap_or_else(|_| self.settings.clone());
-                    self.scan_local_image_cache();
-                    self.prefetch_thumbnails(cx);
-                    self.prefetch_channel_avatars(cx);
-                    window.push_notification(
-                        format!("Database moved to {}", db_path.display()),
-                        cx,
-                    );
+                        .unwrap_or_else(|_| app.settings.clone());
+                    app.scan_local_image_cache();
+                    app.prefetch_thumbnails(cx);
+                    app.prefetch_channel_avatars(cx);
+                    let msg = if switched_existing {
+                        format!("Switched to existing database at {}", db_path.display())
+                    } else {
+                        format!("Database moved to {}", db_path.display())
+                    };
+                    crate::logger::info(&msg);
+                    window.push_notification(msg, cx);
                     cx.notify();
                 }
                 Err(err) => {
+                    crate::logger::error(format!("Move/switch folder error: {err}"));
                     window.push_notification(
                         Notification::new()
                             .title("Move folder error")
@@ -2568,25 +2603,42 @@ impl OutlierRadarApp {
                         cx,
                     );
                 }
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn backup_db_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dest) = rfd::FileDialog::new()
-            .set_file_name("yt_outlier_radar_backup.db")
-            .save_file()
-        {
-            match self.db.backup_snapshot(&dest) {
+        let runtime = self.runtime.clone();
+        let current_db = self.db.clone();
+        cx.spawn_in(window, async move |_this, cx| {
+            let outcome = runtime
+                .spawn(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let dest = rfd::FileDialog::new()
+                            .set_file_name("yt_outlier_radar_backup.db")
+                            .save_file()?;
+                        Some(current_db.backup_snapshot(&dest))
+                    })
+                    .await
+                })
+                .await;
+            let Ok(Ok(Some(result))) = outcome else {
+                return;
+            };
+            let _ = cx.update(|window, cx| match result {
                 Ok(()) => window.push_notification("Backup snapshot exported", cx),
                 Err(err) => {
                     window.push_notification(
-                        Notification::new().title("Backup failed").message(err.to_string()),
+                        Notification::new()
+                            .title("Backup failed")
+                            .message(err.to_string()),
                         cx,
                     );
                 }
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn vacuum_db(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4018,21 +4070,35 @@ impl OutlierRadarApp {
     }
 
     pub fn import_ai_formats_from_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON / Text", &["json", "txt"])
-            .pick_file()
-        else {
-            return;
-        };
-        match std::fs::read_to_string(&path) {
-            Ok(raw) => self.apply_imported_ai_formats(&raw, window, cx),
-            Err(err) => {
-                window.push_notification(
-                    Notification::new().title("Read failed").message(err.to_string()),
-                    cx,
-                );
-            }
-        }
+        let runtime = self.runtime.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = runtime
+                .spawn(async move {
+                    tokio::task::spawn_blocking(|| {
+                        let path = rfd::FileDialog::new()
+                            .add_filter("JSON / Text", &["json", "txt"])
+                            .pick_file()?;
+                        Some(std::fs::read_to_string(&path))
+                    })
+                    .await
+                })
+                .await;
+            let Ok(Ok(Some(result))) = outcome else {
+                return;
+            };
+            let _ = this.update_in(cx, |app, window, cx| match result {
+                Ok(raw) => app.apply_imported_ai_formats(&raw, window, cx),
+                Err(err) => {
+                    window.push_notification(
+                        Notification::new()
+                            .title("Read failed")
+                            .message(err.to_string()),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     fn apply_imported_ai_formats(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {

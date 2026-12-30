@@ -135,11 +135,19 @@ impl Database {
 
     /// Persist a newly chosen database path so subsequent launches reopen the same location.
     pub fn remember_path(path: &Path) {
-        let pointer = Self::location_pointer_path();
-        if let Some(parent) = pointer.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        #[cfg(test)]
+        {
+            let _ = path;
+            return;
         }
-        let _ = std::fs::write(&pointer, path.to_string_lossy().as_bytes());
+        #[cfg(not(test))]
+        {
+            let pointer = Self::location_pointer_path();
+            if let Some(parent) = pointer.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&pointer, path.to_string_lossy().as_bytes());
+        }
     }
 
     /// Return `channel_id`s synced recently enough to skip during discovery:
