@@ -36,6 +36,15 @@ It automatically:
 - Headless install: `OuTube-Setup.exe --silent`
 - Uninstall: `OuTube-Setup.exe --uninstall`
 
+## Companion Android App (`android/`)
+
+A strictly read-only Kotlin / Jetpack Compose companion app lives in [`android/`](android/) and links directly to your `yt_outlier_radar.db` in Google Drive or local storage via Android's Storage Access Framework:
+
+- **Dynamic Auto-Sync**: Automatically checks and refreshes from your linked database on launch, on app resume, and periodically in the foreground using SHA-256 change detection (no manual re-link needed when your desktop DB updates).
+- **Word Analyzer**: 1:1 local exact whole-word title analyzer matching the desktop app (`"exact phrase"`, `-exclude`, `OR`) with 6 summary metrics, top matching videos, and **unlimited side-by-side word comparison** with independently ranked bar charts and winner leaderboard.
+- **Browse & Play**: Randomized Home feed, All Outliers with uncapped filters, Bookmarks, Early Breakouts, Trending Formats, Title Changes, Cached Insights, Channels, and Thumbnail / Outlier Games.
+- **APK Downloads**: Pre-built companion APKs are attached to [GitHub Releases](https://github.com/ZaneYeet/outube/releases).
+
 ## Run Tests
 
 ```bash

@@ -9,10 +9,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.outube.companion.state.RadarViewModel
 import com.outube.companion.ui.MainApp
 import com.outube.companion.ui.theme.OuTubeCompanionTheme
 import com.outube.companion.ui.theme.ProvideMotionPreferences
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -43,6 +48,15 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    delay(60_000L)
+                    viewModel.onPeriodicSyncTick()
+                }
+            }
+        }
+
         setContent {
             val state by viewModel.uiState.collectAsState()
             ProvideMotionPreferences(userReducedMotion = state.reducedMotion) {
@@ -61,5 +75,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppResumed()
     }
 }

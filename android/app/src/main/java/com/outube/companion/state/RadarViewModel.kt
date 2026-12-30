@@ -8,6 +8,7 @@ import com.outube.companion.data.FormatClusterEngine
 import com.outube.companion.data.Formatters
 import com.outube.companion.data.ReadOnlyDatabaseReader
 import com.outube.companion.data.SqliteDatabaseCopier
+import com.outube.companion.data.WordAnalyzerEngine
 import com.outube.companion.model.ActiveGameState
 import com.outube.companion.model.AiAnalysisRecord
 import com.outube.companion.model.ChannelRecord
@@ -25,7 +26,9 @@ import com.outube.companion.model.RadarSnapshot
 import com.outube.companion.model.SortField
 import com.outube.companion.model.VideoRecord
 import com.outube.companion.model.VideoSnapshotPoint
+import com.outube.companion.model.WordAnalysisReport
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -67,6 +70,13 @@ data class RadarUiState(
     val selectedVideoAnalyses: List<AiAnalysisRecord> = emptyList(),
     val isLoadingSnapshots: Boolean = false,
     val isLoadingDb: Boolean = false,
+    val isSyncingInBackground: Boolean = false,
+    val lastCheckedEpochMs: Long = 0L,
+    val autoSyncEnabled: Boolean = true,
+    val wordAnalyzerInput: String = "",
+    val wordAnalyzerQuery: String = "",
+    val wordAnalyzerReport: WordAnalysisReport = WordAnalysisReport(),
+    val wordComparisons: List<WordAnalysisReport> = emptyList(),
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val darkTheme: Boolean = true,
@@ -77,10 +87,13 @@ data class RadarUiState(
 class RadarViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = RadarPreferences(application)
     private var nextSessionHistoryId = -1L
+    private var syncJob: Job? = null
+    private var lastSyncAttemptEpochMs = 0L
 
     private val _uiState = MutableStateFlow(
         RadarUiState(
             linkedDbInfo = prefs.getLinkedDbInfo(),
+            autoSyncEnabled = prefs.isAutoSyncEnabled(),
             darkTheme = prefs.isDarkTheme(),
             dynamicColor = prefs.isDynamicColor(),
             reducedMotion = prefs.isReducedMotion(),
@@ -94,14 +107,21 @@ class RadarViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun loadExistingLocalCopyIfPresent() {
         val localFile = SqliteDatabaseCopier.getLocalDatabaseFile(getApplication())
-        if (!localFile.exists()) return
+        val linkedInfo = prefs.getLinkedDbInfo()
+        if (!localFile.exists()) {
+            // If we have a linked URI but no local copy yet, immediately try syncing.
+            if (linkedInfo != null && prefs.isAutoSyncEnabled()) {
+                syncFromLinkedUriIfUpdated(force = false, silent = true)
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingDb = true, errorMessage = null) }
             try {
                 val snapshot = withContext(Dispatchers.IO) {
                     ReadOnlyDatabaseReader.loadSnapshot(localFile)
                 }
-                applySnapshot(snapshot, prefs.getLinkedDbInfo(), status = null)
+                applySnapshot(snapshot, linkedInfo, status = null)
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -109,28 +129,55 @@ class RadarViewModel(application: Application) : AndroidViewModel(application) {
                         errorMessage = "Could not open cached database: ${e.message ?: "unknown error"}",
                     )
                 }
+            } finally {
+                // Immediately check if the linked Drive/local database was updated since last cache.
+                if (prefs.getLinkedDbInfo() != null && prefs.isAutoSyncEnabled()) {
+                    syncFromLinkedUriIfUpdated(force = true, silent = true)
+                }
             }
         }
     }
 
+    /**
+     * Called when the app returns to the foreground (ON_RESUME) or from the
+     * periodic foreground sync loop so updates in Google Drive/local storage
+     * are picked up automatically without manual reloading.
+     */
+    fun onAppResumed() {
+        if (!_uiState.value.autoSyncEnabled) return
+        if (_uiState.value.linkedDbInfo == null) return
+        syncFromLinkedUriIfUpdated(force = false, silent = true)
+    }
+
+    fun onPeriodicSyncTick() {
+        if (!_uiState.value.autoSyncEnabled) return
+        if (_uiState.value.linkedDbInfo == null) return
+        syncFromLinkedUriIfUpdated(force = false, silent = true)
+    }
+
     fun linkDatabaseUri(uri: Uri) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingDb = true, errorMessage = null, statusMessage = null) }
+        syncJob?.cancel()
+        syncJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingDb = true, isSyncingInBackground = false, errorMessage = null, statusMessage = null) }
             try {
                 val app = getApplication<Application>()
                 val copyResult = withContext(Dispatchers.IO) {
-                    SqliteDatabaseCopier.copyFromUri(app, uri)
+                    SqliteDatabaseCopier.copyFromUri(app, uri, null)
                 }
                 val info = LinkedDbInfo(
                     uriString = uri.toString(),
                     displayName = copyResult.displayName,
                     sizeBytes = copyResult.sizeBytes,
                     lastSyncedEpochMs = copyResult.copiedAtEpochMs,
+                    remoteLastModifiedEpochMs = copyResult.remoteLastModifiedEpochMs,
+                    contentSha256 = copyResult.contentSha256,
                 )
                 val snapshot = withContext(Dispatchers.IO) {
                     ReadOnlyDatabaseReader.loadSnapshot(copyResult.dbFile)
                 }
                 prefs.saveLinkedDbInfo(info)
+                lastSyncAttemptEpochMs = System.currentTimeMillis()
+                _uiState.update { it.copy(lastCheckedEpochMs = lastSyncAttemptEpochMs) }
                 applySnapshot(
                     snapshot = snapshot,
                     linkedInfo = info,
@@ -140,6 +187,7 @@ class RadarViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isLoadingDb = false,
+                        isSyncingInBackground = false,
                         errorMessage = e.message ?: "Failed to link database from file manager.",
                     )
                 }
@@ -148,14 +196,91 @@ class RadarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun reloadFromLinkedUri() {
+        syncFromLinkedUriIfUpdated(force = true, silent = false)
+    }
+
+    fun syncFromLinkedUriIfUpdated(force: Boolean, silent: Boolean) {
         val info = _uiState.value.linkedDbInfo ?: return
+        if (syncJob?.isActive == true && silent) return
+        val now = System.currentTimeMillis()
+        if (!force && silent && (now - lastSyncAttemptEpochMs) < MIN_AUTO_SYNC_INTERVAL_MS) {
+            return
+        }
         val uri = try {
             Uri.parse(info.uriString)
         } catch (_: Exception) {
-            _uiState.update { it.copy(errorMessage = "Saved file link is invalid. Please re-link.") }
+            if (!silent) {
+                _uiState.update { it.copy(errorMessage = "Saved file link is invalid. Please re-link.") }
+            }
             return
         }
-        linkDatabaseUri(uri)
+
+        lastSyncAttemptEpochMs = now
+        if (!silent) {
+            syncJob?.cancel()
+        }
+        syncJob = viewModelScope.launch {
+            _uiState.update {
+                if (silent) it.copy(isSyncingInBackground = true)
+                else it.copy(isLoadingDb = true, errorMessage = null, statusMessage = null)
+            }
+            try {
+                val app = getApplication<Application>()
+                val prevHash = info.contentSha256.takeIf { it.isNotBlank() }
+                val copyResult = withContext(Dispatchers.IO) {
+                    SqliteDatabaseCopier.copyFromUri(app, uri, prevHash)
+                }
+                val checkedAt = System.currentTimeMillis()
+                val updatedInfo = LinkedDbInfo(
+                    uriString = info.uriString,
+                    displayName = copyResult.displayName,
+                    sizeBytes = copyResult.sizeBytes,
+                    lastSyncedEpochMs = if (copyResult.changed) copyResult.copiedAtEpochMs else info.lastSyncedEpochMs,
+                    remoteLastModifiedEpochMs = copyResult.remoteLastModifiedEpochMs,
+                    contentSha256 = copyResult.contentSha256,
+                )
+                prefs.saveLinkedDbInfo(updatedInfo)
+
+                if (copyResult.changed || _uiState.value.snapshot == null) {
+                    val snapshot = withContext(Dispatchers.IO) {
+                        ReadOnlyDatabaseReader.loadSnapshot(copyResult.dbFile)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            lastCheckedEpochMs = checkedAt,
+                            isSyncingInBackground = false,
+                        )
+                    }
+                    applySnapshot(
+                        snapshot = snapshot,
+                        linkedInfo = updatedInfo,
+                        status = if (silent) {
+                            "Database updated (${snapshot.meta.totalVideos} videos)"
+                        } else {
+                            "Reloaded ${copyResult.displayName} (${snapshot.meta.totalVideos} videos)"
+                        },
+                    )
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            linkedDbInfo = updatedInfo,
+                            lastCheckedEpochMs = checkedAt,
+                            isLoadingDb = false,
+                            isSyncingInBackground = false,
+                            statusMessage = if (silent) it.statusMessage else "Database is already up to date.",
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isLoadingDb = false,
+                        isSyncingInBackground = false,
+                        errorMessage = if (silent) it.errorMessage else (e.message ?: "Failed to reload database."),
+                    )
+                }
+            }
+        }
     }
 
     fun unlinkDatabase() {
@@ -608,6 +733,72 @@ class RadarViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleAutoSync(enabled: Boolean) {
+        prefs.setAutoSyncEnabled(enabled)
+        _uiState.update { it.copy(autoSyncEnabled = enabled) }
+        if (enabled && _uiState.value.linkedDbInfo != null) {
+            syncFromLinkedUriIfUpdated(force = true, silent = true)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Word Analyzer (exact whole-word matching + unlimited word comparison)
+    // -----------------------------------------------------------------------
+
+    fun setWordAnalyzerInput(text: String) {
+        _uiState.update { it.copy(wordAnalyzerInput = text) }
+    }
+
+    fun runWordAnalysis() {
+        val query = _uiState.value.wordAnalyzerInput.trim()
+        val videos = _uiState.value.snapshot?.videos ?: emptyList()
+        viewModelScope.launch {
+            val report = withContext(Dispatchers.Default) {
+                WordAnalyzerEngine.analyzeWordLocally(videos, query)
+            }
+            _uiState.update {
+                it.copy(
+                    wordAnalyzerQuery = query,
+                    wordAnalyzerReport = report,
+                )
+            }
+        }
+    }
+
+    fun addWordToComparison() {
+        val query = _uiState.value.wordAnalyzerInput.trim()
+        if (query.isEmpty()) return
+        val current = _uiState.value.wordComparisons
+        if (current.any { it.query.equals(query, ignoreCase = true) }) {
+            _uiState.update { it.copy(statusMessage = "\"$query\" is already in comparison.") }
+            return
+        }
+        val videos = _uiState.value.snapshot?.videos ?: emptyList()
+        viewModelScope.launch {
+            val report = withContext(Dispatchers.Default) {
+                WordAnalyzerEngine.analyzeWordLocally(videos, query)
+            }
+            _uiState.update {
+                it.copy(
+                    wordAnalyzerQuery = query,
+                    wordAnalyzerReport = report,
+                    wordComparisons = it.wordComparisons + report,
+                )
+            }
+        }
+    }
+
+    fun removeWordFromComparison(index: Int) {
+        _uiState.update { st ->
+            if (index !in st.wordComparisons.indices) return@update st
+            st.copy(wordComparisons = st.wordComparisons.toMutableList().apply { removeAt(index) })
+        }
+    }
+
+    fun clearWordComparisons() {
+        _uiState.update { it.copy(wordComparisons = emptyList()) }
+    }
+
     // -----------------------------------------------------------------------
     // Display & Messages
     // -----------------------------------------------------------------------
@@ -677,6 +868,15 @@ class RadarViewModel(application: Application) : AndroidViewModel(application) {
             val currentFilter = _uiState.value.filter
             val filtered = applyFilters(snapshot.videos, currentFilter)
             val homeVids = buildHomeVideos(snapshot.videos, homeFmt, seed)
+            val curWordQuery = _uiState.value.wordAnalyzerQuery
+            val recomputedWordReport = if (curWordQuery.isNotBlank()) {
+                WordAnalyzerEngine.analyzeWordLocally(snapshot.videos, curWordQuery)
+            } else {
+                WordAnalysisReport()
+            }
+            val recomputedComparisons = _uiState.value.wordComparisons.map { entry ->
+                WordAnalyzerEngine.analyzeWordLocally(snapshot.videos, entry.query)
+            }
             ComputedSnapshotData(
                 channelsById = channelsById,
                 videosById = videosById,
@@ -691,6 +891,8 @@ class RadarViewModel(application: Application) : AndroidViewModel(application) {
                 localClusters = localClusters,
                 importedClusters = importedClusters,
                 filtered = filtered,
+                wordAnalyzerReport = recomputedWordReport,
+                wordComparisons = recomputedComparisons,
             )
         }
 
@@ -713,6 +915,8 @@ class RadarViewModel(application: Application) : AndroidViewModel(application) {
                 videosById = computed.videosById,
                 thumbnailGameHistory = snapshot.thumbnailGameHistory,
                 outlierGameHistory = snapshot.outlierGameHistory,
+                wordAnalyzerReport = computed.wordAnalyzerReport,
+                wordComparisons = computed.wordComparisons,
                 isLoadingDb = false,
                 statusMessage = status,
                 errorMessage = null,
@@ -777,5 +981,11 @@ class RadarViewModel(application: Application) : AndroidViewModel(application) {
         val localClusters: List<FormatCluster>,
         val importedClusters: List<FormatCluster>,
         val filtered: List<VideoRecord>,
+        val wordAnalyzerReport: WordAnalysisReport,
+        val wordComparisons: List<WordAnalysisReport>,
     )
+
+    companion object {
+        private const val MIN_AUTO_SYNC_INTERVAL_MS = 5_000L
+    }
 }

@@ -40,6 +40,7 @@ fun DatabaseSettingsScreen(
     onPickFromDrive: () -> Unit,
     onReloadFromDrive: () -> Unit,
     onUnlinkDatabase: () -> Unit,
+    onToggleAutoSync: (Boolean) -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
     onToggleReducedMotion: (Boolean) -> Unit,
@@ -84,12 +85,26 @@ fun DatabaseSettingsScreen(
                         } else {
                             "—"
                         }
+                        val checkedLabel = if (state.lastCheckedEpochMs > 0L) {
+                            DateFormat.getTimeInstance(DateFormat.SHORT)
+                                .format(Date(state.lastCheckedEpochMs))
+                        } else {
+                            "—"
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             InfoRow("File", info.displayName)
                             InfoRow("Size", Formatters.formatFileSize(info.sizeBytes))
-                            InfoRow("Last Loaded", syncedLabel)
+                            InfoRow("Last Updated", syncedLabel)
+                            InfoRow("Last Checked", if (state.isSyncingInBackground) "Checking..." else checkedLabel)
                             InfoRow("Access Mode", "SQLite OPEN_READONLY")
                         }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        SwitchRow(
+                            title = "Auto-sync on open & resume",
+                            subtitle = "Automatically pulls updates from Google Drive when the DB changes",
+                            checked = state.autoSyncEnabled,
+                            onCheckedChange = onToggleAutoSync,
+                        )
                     } else {
                         Text(
                             text = "No database linked yet. Tap below to open Android's stock file manager and pick yt_outlier_radar.db from Google Drive or local storage.",

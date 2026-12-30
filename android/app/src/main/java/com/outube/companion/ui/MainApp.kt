@@ -81,6 +81,7 @@ import com.outube.companion.ui.screens.MyChannelScreen
 import com.outube.companion.ui.screens.OutliersScreen
 import com.outube.companion.ui.screens.TrendingFormatsScreen
 import com.outube.companion.ui.screens.VideoDetailSheet
+import com.outube.companion.ui.screens.WordAnalyzerScreen
 import com.outube.companion.ui.theme.LocalReducedMotion
 import com.outube.companion.ui.theme.MotionTokens
 import kotlinx.coroutines.launch
@@ -88,9 +89,9 @@ import kotlinx.coroutines.launch
 private val FLOATING_NAV_PAGES = listOf(
     CompanionPage.HOME,
     CompanionPage.OUTLIERS,
+    CompanionPage.WORD_ANALYZER,
     CompanionPage.THUMBNAIL_GAME,
     CompanionPage.BOOKMARKS,
-    CompanionPage.TRENDING_FORMATS,
 )
 
 private fun pageIcon(page: CompanionPage): ImageVector = when (page) {
@@ -101,6 +102,7 @@ private fun pageIcon(page: CompanionPage): ImageVector = when (page) {
     CompanionPage.THUMBNAIL_GAME -> AppIcons.Eye
     CompanionPage.OUTLIER_GAME -> AppIcons.Gamepad
     CompanionPage.TRENDING_FORMATS -> AppIcons.TrendingUp
+    CompanionPage.WORD_ANALYZER -> AppIcons.WordAnalyzer
     CompanionPage.CHANGES -> AppIcons.SwapTitles
     CompanionPage.AI_INSIGHTS -> AppIcons.Sparkle
     CompanionPage.FAVORITES -> AppIcons.Heart
@@ -317,7 +319,7 @@ fun MainApp(
                             }
                         },
                     )
-                    if (state.isLoadingDb) {
+                    if (state.isLoadingDb || state.isSyncingInBackground) {
                         LinearProgressIndicator(
                             modifier = Modifier.fillMaxWidth(),
                             color = MaterialTheme.colorScheme.primary,
@@ -383,6 +385,16 @@ fun MainApp(
                             onVideoClick = viewModel::openVideoDetail,
                             onPickFromDrive = onPickDatabaseFromDrive,
                         )
+                        CompanionPage.WORD_ANALYZER -> WordAnalyzerScreen(
+                            state = state,
+                            onInputChange = viewModel::setWordAnalyzerInput,
+                            onAnalyze = viewModel::runWordAnalysis,
+                            onAddToComparison = viewModel::addWordToComparison,
+                            onRemoveComparison = viewModel::removeWordFromComparison,
+                            onClearComparisons = viewModel::clearWordComparisons,
+                            onVideoClick = viewModel::openVideoDetail,
+                            onPickFromDrive = onPickDatabaseFromDrive,
+                        )
                         CompanionPage.EARLY_BREAKOUTS -> EarlyBreakoutsScreen(
                             state = state,
                             onVideoClick = viewModel::openVideoDetail,
@@ -420,6 +432,7 @@ fun MainApp(
                             onPickFromDrive = onPickDatabaseFromDrive,
                             onReloadFromDrive = viewModel::reloadFromLinkedUri,
                             onUnlinkDatabase = viewModel::unlinkDatabase,
+                            onToggleAutoSync = viewModel::toggleAutoSync,
                             onToggleDarkTheme = viewModel::toggleDarkTheme,
                             onToggleDynamicColor = viewModel::toggleDynamicColor,
                             onToggleReducedMotion = viewModel::toggleReducedMotion,

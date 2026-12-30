@@ -55,6 +55,22 @@ object AppIcons {
         }
     }
 
+    val WordAnalyzer: ImageVector by lazy {
+        vectorIcon("WordAnalyzer") {
+            strokePath(1.9f) {
+                moveTo(4f, 6f); lineTo(14f, 6f)
+                moveTo(4f, 11f); lineTo(10f, 11f)
+                moveTo(4f, 16f); lineTo(9f, 16f)
+                moveTo(15.5f, 11.5f)
+                curveTo(13.57f, 11.5f, 12f, 13.07f, 12f, 15f)
+                curveTo(12f, 16.93f, 13.57f, 18.5f, 15.5f, 18.5f)
+                curveTo(17.43f, 18.5f, 19f, 16.93f, 19f, 15f)
+                curveTo(19f, 13.07f, 17.43f, 11.5f, 15.5f, 11.5f); close()
+                moveTo(18.2f, 17.7f); lineTo(21f, 20.5f)
+            }
+        }
+    }
+
     val Bolt: ImageVector by lazy {
         vectorIcon("Bolt") {
             strokePath(1.9f) {

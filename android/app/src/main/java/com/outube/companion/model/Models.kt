@@ -17,6 +17,7 @@ enum class CompanionPage(
     THUMBNAIL_GAME("Thumbnail Game", "Thumbnails", "Games", "Pick which video earned more views"),
     OUTLIER_GAME("Outlier Game", "Outliers", "Games", "Pick which video outperformed its channel most"),
     TRENDING_FORMATS("Trending Formats", "Formats", "Analyze", "Local pattern clusters & imported formats"),
+    WORD_ANALYZER("Word Analyzer", "Words", "Analyze", "Exact whole-word outlier scoring & unlimited comparison"),
     CHANGES("Title Changes", "Changes", "Analyze", "Before -> After title edits logged across syncs"),
     AI_INSIGHTS("Cached Insights", "Insights", "Analyze", "Read-only cached analyses stored inside the DB"),
     FAVORITES("Favorite Channels", "Favorites", "Tracked", "Pinned creators — tap to view their videos"),
@@ -294,9 +295,21 @@ data class RadarSnapshot(
     val outlierGameHistory: List<GameHistoryEntry>,
 )
 
+data class WordAnalysisReport(
+    val query: String = "",
+    val matchCount: Int = 0,
+    val avgOutlierScore: Double = 0.0,
+    val medianOutlierScore: Double = 0.0,
+    val highSignalPct: Double = 0.0,
+    val totalViews: Long = 0L,
+    val topVideos: List<VideoRecord> = emptyList(),
+)
+
 data class LinkedDbInfo(
     val uriString: String,
     val displayName: String,
     val sizeBytes: Long,
     val lastSyncedEpochMs: Long,
+    val remoteLastModifiedEpochMs: Long = 0L,
+    val contentSha256: String = "",
 )

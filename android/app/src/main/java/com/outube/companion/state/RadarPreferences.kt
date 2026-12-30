@@ -13,6 +13,8 @@ class RadarPreferences(context: Context) {
             displayName = prefs.getString(KEY_NAME, "yt_outlier_radar.db") ?: "yt_outlier_radar.db",
             sizeBytes = prefs.getLong(KEY_SIZE, 0L),
             lastSyncedEpochMs = prefs.getLong(KEY_SYNCED_AT, 0L),
+            remoteLastModifiedEpochMs = prefs.getLong(KEY_REMOTE_MODIFIED_AT, 0L),
+            contentSha256 = prefs.getString(KEY_CONTENT_SHA256, "") ?: "",
         )
     }
 
@@ -22,6 +24,8 @@ class RadarPreferences(context: Context) {
             .putString(KEY_NAME, info.displayName)
             .putLong(KEY_SIZE, info.sizeBytes)
             .putLong(KEY_SYNCED_AT, info.lastSyncedEpochMs)
+            .putLong(KEY_REMOTE_MODIFIED_AT, info.remoteLastModifiedEpochMs)
+            .putString(KEY_CONTENT_SHA256, info.contentSha256)
             .apply()
     }
 
@@ -31,7 +35,15 @@ class RadarPreferences(context: Context) {
             .remove(KEY_NAME)
             .remove(KEY_SIZE)
             .remove(KEY_SYNCED_AT)
+            .remove(KEY_REMOTE_MODIFIED_AT)
+            .remove(KEY_CONTENT_SHA256)
             .apply()
+    }
+
+    fun isAutoSyncEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_SYNC, true)
+
+    fun setAutoSyncEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_SYNC, enabled).apply()
     }
 
     fun isDarkTheme(): Boolean = prefs.getBoolean(KEY_DARK_THEME, true)
@@ -58,6 +70,9 @@ class RadarPreferences(context: Context) {
         private const val KEY_NAME = "linked_db_name"
         private const val KEY_SIZE = "linked_db_size"
         private const val KEY_SYNCED_AT = "linked_db_synced_at"
+        private const val KEY_REMOTE_MODIFIED_AT = "linked_db_remote_modified_at"
+        private const val KEY_CONTENT_SHA256 = "linked_db_content_sha256"
+        private const val KEY_AUTO_SYNC = "auto_sync_enabled"
         private const val KEY_DARK_THEME = "dark_theme"
         private const val KEY_DYNAMIC_COLOR = "dynamic_color"
         private const val KEY_REDUCED_MOTION = "reduced_motion"

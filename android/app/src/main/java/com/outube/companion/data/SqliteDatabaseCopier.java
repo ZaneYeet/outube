@@ -4,6 +4,7 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 
 import androidx.annotation.NonNull;
@@ -15,6 +16,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 
 /**
@@ -35,17 +38,43 @@ public final class SqliteDatabaseCopier {
 
     private SqliteDatabaseCopier() {}
 
+    public static final class RemoteMetadata {
+        public final long lastModifiedEpochMs;
+        public final long sizeBytes;
+        @Nullable public final String displayName;
+
+        public RemoteMetadata(long lastModifiedEpochMs, long sizeBytes, @Nullable String displayName) {
+            this.lastModifiedEpochMs = lastModifiedEpochMs;
+            this.sizeBytes = sizeBytes;
+            this.displayName = displayName;
+        }
+    }
+
     public static final class CopyResult {
         @NonNull public final File dbFile;
         @NonNull public final String displayName;
         public final long sizeBytes;
         public final long copiedAtEpochMs;
+        public final long remoteLastModifiedEpochMs;
+        @NonNull public final String contentSha256;
+        public final boolean changed;
 
-        public CopyResult(@NonNull File dbFile, @NonNull String displayName, long sizeBytes, long copiedAtEpochMs) {
+        public CopyResult(
+                @NonNull File dbFile,
+                @NonNull String displayName,
+                long sizeBytes,
+                long copiedAtEpochMs,
+                long remoteLastModifiedEpochMs,
+                @NonNull String contentSha256,
+                boolean changed
+        ) {
             this.dbFile = dbFile;
             this.displayName = displayName;
             this.sizeBytes = sizeBytes;
             this.copiedAtEpochMs = copiedAtEpochMs;
+            this.remoteLastModifiedEpochMs = remoteLastModifiedEpochMs;
+            this.contentSha256 = contentSha256;
+            this.changed = changed;
         }
     }
 
@@ -55,12 +84,57 @@ public final class SqliteDatabaseCopier {
     }
 
     @NonNull
+    public static RemoteMetadata queryRemoteMetadata(@NonNull ContentResolver resolver, @NonNull Uri uri) {
+        long lastModified = 0L;
+        long size = -1L;
+        String displayName = null;
+        String[] projection = new String[]{
+                OpenableColumns.DISPLAY_NAME,
+                OpenableColumns.SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        };
+        try (Cursor cursor = resolver.query(uri, projection, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                    displayName = cursor.getString(nameIdx);
+                }
+                int sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    size = cursor.getLong(sizeIdx);
+                }
+                int modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
+                if (modIdx >= 0 && !cursor.isNull(modIdx)) {
+                    lastModified = cursor.getLong(modIdx);
+                }
+            }
+        } catch (Exception ignored) {
+            // Some providers reject COLUMN_LAST_MODIFIED; fall back to basic query below.
+            displayName = queryDisplayName(resolver, uri);
+        }
+        if (displayName == null || displayName.isBlank()) {
+            displayName = queryDisplayName(resolver, uri);
+        }
+        return new RemoteMetadata(lastModified, size, displayName);
+    }
+
+    @NonNull
     public static CopyResult copyFromUri(@NonNull Context context, @NonNull Uri uri) throws IOException {
+        return copyFromUri(context, uri, null);
+    }
+
+    @NonNull
+    public static CopyResult copyFromUri(
+            @NonNull Context context,
+            @NonNull Uri uri,
+            @Nullable String previousSha256
+    ) throws IOException {
         if (!"content".equalsIgnoreCase(uri.getScheme())) {
             throw new IOException("Only content:// files selected from Android's file manager are allowed.");
         }
         ContentResolver resolver = context.getContentResolver();
-        String displayName = queryDisplayName(resolver, uri);
+        RemoteMetadata meta = queryRemoteMetadata(resolver, uri);
+        String displayName = meta.displayName;
 
         File targetFile = new File(context.getFilesDir(), LOCAL_DB_FILENAME);
         File tempFile = new File(context.getFilesDir(), TEMP_DB_FILENAME);
@@ -70,6 +144,7 @@ public final class SqliteDatabaseCopier {
             tempFile.delete();
         }
 
+        MessageDigest digest = createSha256Digest();
         long totalBytes = 0L;
         try (InputStream in = resolver.openInputStream(uri)) {
             if (in == null) {
@@ -82,6 +157,9 @@ public final class SqliteDatabaseCopier {
                     totalBytes += read;
                     if (totalBytes > MAX_DB_BYTES) {
                         throw new IOException("Database file exceeds the 512 MB safety limit.");
+                    }
+                    if (digest != null) {
+                        digest.update(buffer, 0, read);
                     }
                     out.write(buffer, 0, read);
                 }
@@ -105,6 +183,26 @@ public final class SqliteDatabaseCopier {
             throw new IOException("The selected file is not a valid SQLite 3 database (.db). Choose yt_outlier_radar.db.");
         }
 
+        String newSha256 = digest != null ? toHex(digest.digest()) : Long.toHexString(totalBytes) + ":" + Long.toHexString(meta.lastModifiedEpochMs);
+        String effectivePrevHash = previousSha256;
+        if ((effectivePrevHash == null || effectivePrevHash.isEmpty()) && targetFile.exists()) {
+            effectivePrevHash = computeSha256(targetFile);
+        }
+        boolean changed = !targetFile.exists() || !newSha256.equals(effectivePrevHash);
+
+        if (!changed) {
+            cleanupTemp(tempFile);
+            return new CopyResult(
+                    targetFile,
+                    displayName != null && !displayName.isBlank() ? displayName : LOCAL_DB_FILENAME,
+                    targetFile.length(),
+                    System.currentTimeMillis(),
+                    meta.lastModifiedEpochMs,
+                    newSha256,
+                    false
+            );
+        }
+
         if (targetFile.exists() && !targetFile.delete()) {
             cleanupTemp(tempFile);
             throw new IOException("Could not replace the existing cached database copy.");
@@ -119,8 +217,48 @@ public final class SqliteDatabaseCopier {
                 targetFile,
                 displayName != null && !displayName.isBlank() ? displayName : LOCAL_DB_FILENAME,
                 targetFile.length(),
-                System.currentTimeMillis()
+                System.currentTimeMillis(),
+                meta.lastModifiedEpochMs,
+                newSha256,
+                true
         );
+    }
+
+    @NonNull
+    public static String computeSha256(@NonNull File file) {
+        MessageDigest digest = createSha256Digest();
+        if (digest == null) return "";
+        byte[] buffer = new byte[BUFFER_SIZE];
+        try (FileInputStream fis = new FileInputStream(file)) {
+            int read;
+            while ((read = fis.read(buffer)) != -1) {
+                digest.update(buffer, 0, read);
+            }
+            return toHex(digest.digest());
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    @Nullable
+    private static MessageDigest createSha256Digest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            return null;
+        }
+    }
+
+    @NonNull
+    private static String toHex(@NonNull byte[] bytes) {
+        char[] hexChars = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = hexChars[v >>> 4];
+            out[i * 2 + 1] = hexChars[v & 0x0F];
+        }
+        return new String(out);
     }
 
     public static void clearLocalCopy(@NonNull Context context) {
