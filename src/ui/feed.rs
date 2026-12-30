@@ -80,17 +80,24 @@ pub fn render_feed_view(
                                     .text_size(px(11.0))
                                     .font_family("Cascadia Mono")
                                     .text_color(palette::emerald())
-                                    .child(if app.sync_updated_count > 0 {
-                                        format!(
-                                            "Scraping… {pct}% · {} new · {} updated · {eta_text}",
-                                            app.sync_loaded_count,
-                                            app.sync_updated_count
-                                        )
-                                    } else {
-                                        format!(
-                                            "Scraping… {pct}% · {} new · {eta_text}",
-                                            app.sync_loaded_count
-                                        )
+                                    .child({
+                                        let phase_suffix = if app.scrape_phase.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {}", app.scrape_phase)
+                                        };
+                                        if app.sync_updated_count > 0 {
+                                            format!(
+                                                "Scraping… {pct}%{phase_suffix} · {} new · {} updated · {eta_text}",
+                                                app.sync_loaded_count,
+                                                app.sync_updated_count
+                                            )
+                                        } else {
+                                            format!(
+                                                "Scraping… {pct}%{phase_suffix} · {} new · {eta_text}",
+                                                app.sync_loaded_count
+                                            )
+                                        }
                                     }),
                             ),
                     )
@@ -101,6 +108,80 @@ pub fn render_feed_view(
                             .label("Stop")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_active_scrape(cx);
+                            })),
+                    ),
+            )
+        })
+        // Copyable scrape error banner (shown when a scrape fails or hits errors)
+        .when_some(app.scrape_error.clone(), |el, err_text| {
+            let preview_lines: Vec<String> = err_text
+                .lines()
+                .map(|l| l.to_string())
+                .collect();
+            el.child(
+                v_flex()
+                    .w_full()
+                    .px_6()
+                    .py_3()
+                    .gap_2()
+                    .bg(gpui_kit::rgba(0x7F1D1D33))
+                    .border_b_1()
+                    .border_color(gpui_kit::rgb(0xEF4444))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(gpui_kit::rgb(0xFCA5A5))
+                                    .child("Scrape Error — see details below"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("copy-scrape-error-btn")
+                                            .outline()
+                                            .xsmall()
+                                            .rounded_full()
+                                            .label("Copy Error")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.copy_scrape_error(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("dismiss-scrape-error-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Dismiss")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dismiss_scrape_error(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_h(px(140.0))
+                            .overflow_y_scrollbar()
+                            .p_2()
+                            .gap_0p5()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(gpui_kit::rgba(0xEF444444))
+                            .bg(palette::surface_input())
+                            .children(preview_lines.into_iter().map(|line| {
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_family("Cascadia Mono")
+                                    .text_color(palette::text_primary())
+                                    .child(line)
                             })),
                     ),
             )

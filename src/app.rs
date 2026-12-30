@@ -147,7 +147,10 @@ pub struct OutlierRadarApp {
     pub sync_loaded_count: usize,
     pub sync_updated_count: usize,
     pub sync_started_at: Option<std::time::Instant>,
+    pub scrape_phase: String,
+    pub scrape_error: Option<String>,
     pub cancel_scrape: bool,
+    pub scrape_cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub is_analyzing: bool,
     pub is_running_auto_radar: bool,
     pub auto_radar_attempt: u8,
@@ -389,7 +392,10 @@ impl OutlierRadarApp {
             sync_loaded_count: 0,
             sync_updated_count: 0,
             sync_started_at: None,
+            scrape_phase: String::new(),
+            scrape_error: None,
             cancel_scrape: false,
+            scrape_cancel_token: None,
             is_analyzing: false,
             is_running_auto_radar: false,
             auto_radar_attempt: 0,
@@ -2606,10 +2612,30 @@ impl OutlierRadarApp {
 
     pub fn cancel_active_scrape(&mut self, cx: &mut Context<Self>) {
         self.cancel_scrape = true;
+        if let Some(ref token) = self.scrape_cancel_token {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.scrape_cancel_token = None;
         self.is_syncing = false;
         self.sync_progress = 0.0;
         self.sync_eta_secs = None;
+        self.scrape_phase.clear();
         cx.notify();
+    }
+
+    pub fn dismiss_scrape_error(&mut self, cx: &mut Context<Self>) {
+        self.scrape_error = None;
+        cx.notify();
+    }
+
+    pub fn copy_scrape_error(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(err) = self.scrape_error.clone() {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(err));
+            window.push_notification(
+                Notification::success("Scrape error details copied to clipboard."),
+                cx,
+            );
+        }
     }
 
     pub fn ensure_daily_quota_fresh(&mut self) {
@@ -2654,13 +2680,22 @@ impl OutlierRadarApp {
         }
         let budget = self.scrape_budget_units().max(10.min(remaining));
 
+        if let Some(ref prev_token) = self.scrape_cancel_token {
+            prev_token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let cancel_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_token_bg = cancel_token.clone();
+
         self.is_syncing = true;
         self.cancel_scrape = false;
+        self.scrape_cancel_token = Some(cancel_token);
         self.sync_progress = 0.05;
         self.sync_eta_secs = None;
         self.sync_loaded_count = 0;
         self.sync_updated_count = 0;
         self.sync_started_at = Some(std::time::Instant::now());
+        self.scrape_phase = "Loading recently synced channels…".to_string();
+        self.scrape_error = None;
         crate::logger::notify_os(
             "OuTube Scraping Started",
             format!("Scraping in the background (budget: {budget} quota units)."),
@@ -2701,11 +2736,15 @@ impl OutlierRadarApp {
         let languages_bg = languages.clone();
         let api_key_bg = api_key.clone();
         let (quota_hit_tx, mut quota_hit_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let (err_tx, mut err_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (phase_tx, mut phase_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let err_tx_db = err_tx.clone();
         runtime.spawn(async move {
             crate::logger::info(format!(
                 "Scrape started: budget={budget} units, topic_search={is_topic_search}, niche='{niche}', tracked_channels={}",
                 tracked_channels.len()
             ));
+            let _ = phase_tx.send("Loading recently synced channels…".to_string());
             // Query recently synced channels on Tokio's blocking pool so neither the UI thread
             // nor async HTTP worker threads are ever stalled by SQLite locks.
             let mut skip_ids_bg = tokio::task::spawn_blocking(move || {
@@ -2720,7 +2759,10 @@ impl OutlierRadarApp {
             let api = YouTubeDataApiSource::new(api_key);
             // Scale timeout generously with selected quota budget (up to 20 min for a full 10K scrape)
             let timeout_secs = (180u64 + (budget as u64 / 10)).clamp(180, 1200);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async move {
+            let cancel_for_timeout = cancel_token_bg.clone();
+            let err_tx_inner = err_tx.clone();
+            let phase_tx_inner = phase_tx.clone();
+            let run_result = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async move {
                 // Cap priority-channel refresh to <= 30% of budget so large tracked lists never starve new discovery
                 let priority_budget = ((budget as f32) * 0.30).round() as u32;
                 let mut priority_channels = tracked_channels;
@@ -2732,14 +2774,24 @@ impl OutlierRadarApp {
                     }
                 });
                 let total_priority = priority_channels.len();
+                let est_priority_channels = ((priority_budget / 3).max(1) as usize).min(total_priority.max(1));
                 let mut extra_spent = 0u32;
                 let mut done_priority = 0usize;
+                let mut priority_failures = 0usize;
 
                 // Concurrent waves of 8 instead of sequential loop
                 for chunk in priority_channels.chunks(8) {
+                    if cancel_for_timeout.load(std::sync::atomic::Ordering::Relaxed) {
+                        crate::logger::info("Scrape cancelled during priority phase");
+                        return;
+                    }
                     if extra_spent >= priority_budget {
                         break;
                     }
+                    let _ = phase_tx_inner.send(format!(
+                        "Refreshing tracked channels ({}/{est_priority_channels})…",
+                        done_priority.min(est_priority_channels)
+                    ));
                     let mut join_set = tokio::task::JoinSet::new();
                     for ch in chunk {
                         if extra_spent >= priority_budget {
@@ -2759,35 +2811,71 @@ impl OutlierRadarApp {
                             (ch_clone, res)
                         });
                     }
-                    while let Some(Ok((ch, res))) = join_set.join_next().await {
+                    while let Some(joined) = join_set.join_next().await {
+                        if cancel_for_timeout.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        let Ok((ch, res)) = joined else {
+                            priority_failures += 1;
+                            continue;
+                        };
                         done_priority += 1;
-                        let total_steps = total_priority.max(12);
-                        if let Ok(fetched) = res {
-                            extra_spent = extra_spent.saturating_add(fetched.quota_units_used);
-                            if !fetched.not_modified && !fetched.videos.is_empty() {
-                                let mut updated = ch;
-                                updated.title = fetched.channel_title;
-                                updated.handle = fetched.channel_handle;
-                                updated.subscriber_count = fetched.subscriber_count.or(updated.subscriber_count);
-                                updated.etag = fetched.etag;
-                                let _ = tx_bg.send((
-                                    Some(updated),
-                                    fetched.videos,
-                                    extra_spent,
-                                    done_priority,
-                                    total_steps,
-                                ));
-                            } else {
-                                let _ = tx_bg.send((None, Vec::new(), extra_spent, done_priority, total_steps));
+                        let total_steps = budget.max(1) as usize;
+                        match res {
+                            Ok(fetched) => {
+                                extra_spent = extra_spent.saturating_add(fetched.quota_units_used);
+                                let step = extra_spent.min(budget.max(1)) as usize;
+                                if !fetched.not_modified && !fetched.videos.is_empty() {
+                                    let mut updated = ch;
+                                    updated.title = fetched.channel_title;
+                                    updated.handle = fetched.channel_handle;
+                                    updated.subscriber_count = fetched.subscriber_count.or(updated.subscriber_count);
+                                    updated.etag = fetched.etag;
+                                    let _ = tx_bg.send((
+                                        Some(updated),
+                                        fetched.videos,
+                                        extra_spent,
+                                        step,
+                                        total_steps,
+                                    ));
+                                } else {
+                                    let _ = tx_bg.send((None, Vec::new(), extra_spent, step, total_steps));
+                                }
                             }
-                        } else {
-                            let _ = tx_bg.send((None, Vec::new(), extra_spent, done_priority, total_steps));
+                            Err(crate::youtube::YouTubeError::QuotaExceeded) => {
+                                crate::logger::warn("Scrape stopped in priority phase: YouTube daily quota exceeded");
+                                let _ = err_tx_inner.send(
+                                    "YouTube daily API quota exceeded (10,000 units used). Wait until midnight Pacific Time to scrape again.".to_string(),
+                                );
+                                let _ = quota_hit_tx.send(true);
+                                return;
+                            }
+                            Err(err) => {
+                                priority_failures += 1;
+                                let msg = format!("Channel refresh failed ({}): {err}", ch.title);
+                                crate::logger::warn(&msg);
+                                if priority_failures <= 5 {
+                                    let _ = err_tx_inner.send(msg);
+                                }
+                                let step = extra_spent.min(budget.max(1)) as usize;
+                                let _ = tx_bg.send((None, Vec::new(), extra_spent, step, total_steps));
+                            }
                         }
                     }
                 }
+                if priority_failures > 5 {
+                    let _ = err_tx_inner.send(format!(
+                        "…and {} more channel refresh errors during priority phase.",
+                        priority_failures - 5
+                    ));
+                }
                 crate::logger::info(format!(
-                    "Scrape priority phase done: checked={done_priority}/{total_priority}, spent={extra_spent}/{budget}"
+                    "Scrape priority phase done: checked={done_priority}/{total_priority}, failed={priority_failures}, spent={extra_spent}/{budget}"
                 ));
+
+                if cancel_for_timeout.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
 
                 let remaining_budget = budget.saturating_sub(extra_spent);
                 if remaining_budget < 10 {
@@ -2795,25 +2883,41 @@ impl OutlierRadarApp {
                 }
 
                 if is_topic_search {
+                    let _ = phase_tx_inner.send(format!("Searching topic \"{niche}\"…"));
                     let (inner_tx, mut inner_rx) =
                         tokio::sync::mpsc::unbounded_channel::<(Channel, Vec<Video>, u32)>();
                     let forward_tx = tx_bg.clone();
+                    let total_budget = budget.max(1) as usize;
                     let forwarder = tokio::spawn(async move {
-                        let mut step = done_priority;
                         while let Some((ch, vids, spent)) = inner_rx.recv().await {
-                            step += 1;
+                            let cumulative = extra_spent.saturating_add(spent);
                             let _ = forward_tx.send((
                                 Some(ch),
                                 vids,
-                                extra_spent.saturating_add(spent),
-                                step,
-                                step.max(total_priority + 12),
+                                cumulative,
+                                cumulative.min(budget.max(1)) as usize,
+                                total_budget,
                             ));
                         }
                     });
-                    let _ = api
+                    match api
                         .search_topic_fast_streaming(&niche, remaining_budget, window_n, &languages_bg, inner_tx)
-                        .await;
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(crate::youtube::YouTubeError::QuotaExceeded) => {
+                            crate::logger::warn("Topic search stopped: YouTube daily quota exceeded");
+                            let _ = err_tx_inner.send(
+                                "YouTube daily API quota exceeded during topic search. Wait until midnight Pacific Time.".to_string(),
+                            );
+                            let _ = quota_hit_tx.send(true);
+                        }
+                        Err(err) => {
+                            let msg = format!("Topic search failed for \"{niche}\": {err}");
+                            crate::logger::error(&msg);
+                            let _ = err_tx_inner.send(msg);
+                        }
+                    }
                     let _ = forwarder.await;
                 } else {
                     // Auto-continue discovery rounds until target `budget` is actually consumed,
@@ -2825,7 +2929,12 @@ impl OutlierRadarApp {
                     let mut round_idx = 0usize;
 
                     while discovery_spent + 10 <= remaining_budget && empty_rounds < 3 {
+                        if cancel_for_timeout.load(std::sync::atomic::Ordering::Relaxed) {
+                            crate::logger::info("Scrape cancelled before discovery round");
+                            break;
+                        }
                         round_idx += 1;
+                        let _ = phase_tx_inner.send(format!("Discovering outliers (round {round_idx})…"));
                         let round_budget = remaining_budget.saturating_sub(discovery_spent);
                         let (inner_tx, mut inner_rx) = tokio::sync::mpsc::unbounded_channel::<(
                             Option<Channel>,
@@ -2900,13 +3009,16 @@ impl OutlierRadarApp {
                             }
                             Err(crate::youtube::YouTubeError::QuotaExceeded) => {
                                 crate::logger::warn("Scrape stopped: YouTube daily quota exceeded");
+                                let _ = err_tx_inner.send(
+                                    "YouTube daily API quota exceeded (10,000 units used). Wait until midnight Pacific Time to scrape again.".to_string(),
+                                );
                                 let _ = quota_hit_tx.send(true);
                                 break;
                             }
                             Err(err) => {
-                                crate::logger::warn(format!(
-                                    "Scrape discovery round {round_idx} ended early: {err}"
-                                ));
+                                let msg = format!("Discovery round {round_idx} failed: {err}");
+                                crate::logger::warn(&msg);
+                                let _ = err_tx_inner.send(msg);
                                 tracing::warn!(round = round_idx, %err, "discovery round ended early; retrying next round");
                                 empty_rounds += 1;
                                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2916,6 +3028,14 @@ impl OutlierRadarApp {
                 }
             })
             .await;
+
+            if run_result.is_err() {
+                let msg = format!(
+                    "Scrape timed out after {timeout_secs}s (budget: {budget} quota units). Check your internet connection or Google Drive DB sync speed, then retry with a smaller quota budget."
+                );
+                crate::logger::error(&msg);
+                let _ = err_tx.send(msg);
+            }
         });
         drop(tx);
 
@@ -2936,7 +3056,8 @@ impl OutlierRadarApp {
                 // Heavy work (language filtering, outlier math, SQLite batch fsync, AND reload)
                 // runs on Tokio's blocking pool so neither the UI thread nor async HTTP workers stall.
                 let need_reload = batch_count == 1
-                    || last_db_reload.elapsed() >= std::time::Duration::from_secs(4);
+                    || last_db_reload.elapsed() >= std::time::Duration::from_secs(10);
+                let err_tx_batch = err_tx_db.clone();
                 let persisted = runtime
                     .spawn_blocking(move || {
                         ch_videos.retain(|v| {
@@ -2958,6 +3079,9 @@ impl OutlierRadarApp {
                             match db_writer.upsert_channel_batch(ch_out.as_ref(), &ch_videos, now) {
                                 Ok(counts) => counts,
                                 Err(err) => {
+                                    let msg = format!("Database write failed: {err}");
+                                    crate::logger::error(&msg);
+                                    let _ = err_tx_batch.send(msg);
                                     tracing::warn!(%err, "failed to persist scraped channel batch");
                                     (0, 0)
                                 }
@@ -2975,7 +3099,12 @@ impl OutlierRadarApp {
 
                 let (updated_db, inserted_count, updated_count, reload_opt) = match persisted {
                     Ok(quad) => quad,
-                    Err(_) => break,
+                    Err(join_err) => {
+                        let msg = format!("Database worker task crashed: {join_err}");
+                        crate::logger::error(&msg);
+                        let _ = err_tx_db.send(msg);
+                        break;
+                    }
                 };
                 db_writer = updated_db;
 
@@ -2985,6 +3114,9 @@ impl OutlierRadarApp {
                     if app.cancel_scrape {
                         should_stop = true;
                         return;
+                    }
+                    while let Ok(p) = phase_rx.try_recv() {
+                        app.scrape_phase = p;
                     }
                     app.db = db_for_ui;
                     app.sync_loaded_count += inserted_count;
@@ -3029,30 +3161,90 @@ impl OutlierRadarApp {
             }
 
             let _ = this.update(cx, |app, cx| {
+                let elapsed_secs = app
+                    .sync_started_at
+                    .map(|s| s.elapsed().as_secs())
+                    .unwrap_or(0);
+                let was_cancelled = app.cancel_scrape;
                 app.is_syncing = false;
                 app.sync_progress = 0.0;
                 app.sync_eta_secs = None;
                 app.sync_started_at = None;
+                app.scrape_phase.clear();
+                app.scrape_cancel_token = None;
                 while let Ok((next_topic, next_cat)) = cursor_rx.try_recv() {
                     app.settings.scrape_topic_cursor = next_topic;
                     app.settings.scrape_category_cursor = next_cat;
                 }
-                if quota_hit_rx.try_recv().unwrap_or(false) {
+                let hit_quota = quota_hit_rx.try_recv().unwrap_or(false);
+                if hit_quota {
                     app.settings.api_quota_used_today = 10_000;
                 }
-                crate::logger::info(format!(
-                    "Scrape finished: new={}, updated={}, quota_used={}",
-                    app.sync_loaded_count, app.sync_updated_count, app.settings.api_quota_used_today
-                ));
-                crate::logger::notify_os(
-                    "OuTube Scrape Complete",
-                    format!(
-                        "Added {} new and updated {} videos ({}/10,000 quota used).",
+
+                let mut errors = Vec::new();
+                while let Ok(err) = err_rx.try_recv() {
+                    errors.push(err);
+                }
+
+                if !was_cancelled && !errors.is_empty() {
+                    let log_path = crate::logger::log_path();
+                    let summary = if hit_quota {
+                        "Scrape stopped: YouTube daily API quota exhausted."
+                    } else if app.sync_loaded_count == 0 && app.sync_updated_count == 0 {
+                        "Scrape failed with no videos saved."
+                    } else {
+                        "Scrape finished with errors."
+                    };
+                    let mut report = format!(
+                        "{summary}\nBudget: {budget} units | Elapsed: {elapsed_secs}s | New: {} | Updated: {} | Quota today: {}/10,000\nLog: {}\n\nErrors ({}):",
+                        app.sync_loaded_count,
+                        app.sync_updated_count,
+                        app.settings.api_quota_used_today,
+                        log_path.display(),
+                        errors.len()
+                    );
+                    for (idx, e) in errors.iter().take(10).enumerate() {
+                        report.push_str(&format!("\n{}. {e}", idx + 1));
+                    }
+                    if errors.len() > 10 {
+                        report.push_str(&format!("\n…and {} more error(s) in the log file.", errors.len() - 10));
+                    }
+                    app.scrape_error = Some(report);
+                    crate::logger::error(format!(
+                        "Scrape ended with {} error(s): new={}, updated={}, quota_used={}",
+                        errors.len(),
                         app.sync_loaded_count,
                         app.sync_updated_count,
                         app.settings.api_quota_used_today
-                    ),
-                );
+                    ));
+                    crate::logger::notify_os(
+                        "OuTube Scrape Error",
+                        format!("{summary} Open OuTube to view & copy error details."),
+                    );
+                } else if was_cancelled {
+                    crate::logger::info(format!(
+                        "Scrape cancelled by user: new={}, updated={}, quota_used={}",
+                        app.sync_loaded_count,
+                        app.sync_updated_count,
+                        app.settings.api_quota_used_today
+                    ));
+                } else {
+                    crate::logger::info(format!(
+                        "Scrape finished: new={}, updated={}, quota_used={}",
+                        app.sync_loaded_count,
+                        app.sync_updated_count,
+                        app.settings.api_quota_used_today
+                    ));
+                    crate::logger::notify_os(
+                        "OuTube Scrape Complete",
+                        format!(
+                            "Added {} new and updated {} videos ({}/10,000 quota used).",
+                            app.sync_loaded_count,
+                            app.sync_updated_count,
+                            app.settings.api_quota_used_today
+                        ),
+                    );
+                }
                 app.save_settings_async();
                 app.reload_from_db();
                 app.prefetch_thumbnails(cx);
